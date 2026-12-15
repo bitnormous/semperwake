@@ -181,6 +181,33 @@ tr '\0' '\n' < /proc/"$(tmux display -p -t "$SESSION" '#{pane_pid}')"/environ \
   | grep -c '^ANTHROPIC_API_KEY=.'
 ```
 
+### A credential sent to the wrong company
+
+Pointing `claude` at DeepSeek means pointing it at another company's server. If an Anthropic
+credential were still in `claude`'s environment, `claude` would carry it to that server along with
+whatever else it sends. In Docker every value in `.env` is already in the container's environment,
+including a shared `ANTHROPIC_API_KEY` from the root `.env`, so leaving the variable out of the export
+isn't enough.
+
+**The check:** with `DEEPSEEK_API_KEY` set, `scripts/claude.sh` unsets `ANTHROPIC_API_KEY` and
+`CLAUDE_CODE_OAUTH_TOKEN` before it `exec`s `claude`, and `ANTHROPIC_AUTH_TOKEN` outranks a stored
+Claude login. This prints `0`:
+
+```bash
+tr '\0' '\n' < /proc/"$(tmux display -p -t "$SESSION" '#{pane_pid}')"/environ \
+  | grep -cE '^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)=.'
+```
+
+### An empty account is a login problem, not an API error
+
+On DeepSeek a spent balance comes back as `API Error: 402 Insufficient Balance`. `claude` doesn't
+retry it, so it reads like any failed request, and the API-error path would wake the agent with
+backoff for over half an hour before it alerted. Every wake fails the same way, because only a
+top-up fixes it.
+
+**The check:** `insufficient balance` is on the watchdog's human-only list, beside Anthropic's
+`credit balance`, so it raises `ALERT[login-expired]` on the first pass.
+
 ### The watchdog and the auto-paste can both arm the same session
 
 A session in its first 25 seconds shows a splash with no loop markers, which is exactly what

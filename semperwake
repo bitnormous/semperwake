@@ -75,6 +75,8 @@ write_env() { # write_env <file> <provider> — only the settings this provider 
       # Commented, because a blank value would override a key in the shared .env.
       echo "# Use an API key instead of a Claude login:"
       echo "#ANTHROPIC_API_KEY=sk-ant-..."
+      echo "# Or run on DeepSeek instead of Claude:"
+      echo "#DEEPSEEK_API_KEY=sk-..."
     } > "$1"
   )
 }
@@ -146,7 +148,7 @@ need_value() { # need_value <name> <key> [required prefix]
 }
 
 cmd_check() {
-  local name="$1" dir="$AGENTS/$1" prompt provider key rc=0 lines
+  local name="$1" dir="$AGENTS/$1" prompt provider key dskey rc=0 lines
   prompt="$dir/BOOTSTRAP-PROMPT.txt"
   PROBLEMS=0
   say "checking $name"
@@ -179,7 +181,16 @@ cmd_check() {
 
   # A key that is set but wrong only shows up once the agent tries to think.
   key="$(cfg "$name" ANTHROPIC_API_KEY)"
-  if [ -n "$key" ]; then
+  dskey="$(cfg "$name" DEEPSEEK_API_KEY)"
+  if [ -n "$dskey" ]; then
+    case "$dskey" in
+      sk-ant-*) warn "DEEPSEEK_API_KEY looks like an Anthropic key: copy one from platform.deepseek.com" ;;
+      sk-*)     pass "DEEPSEEK_API_KEY is set: the agent runs on DeepSeek" ;;
+      *)        warn "DEEPSEEK_API_KEY does not start with sk-: check it is a DeepSeek API key" ;;
+    esac
+    [ -z "$key$(cfg "$name" CLAUDE_CODE_OAUTH_TOKEN)" ] \
+      || warn "an Anthropic credential is set too, and is ignored while DEEPSEEK_API_KEY is set"
+  elif [ -n "$key" ]; then
     [ "${key#sk-ant-}" != "$key" ] \
       && pass "ANTHROPIC_API_KEY is set" \
       || warn "ANTHROPIC_API_KEY does not start with sk-ant-: check it is an Anthropic API key"
@@ -192,12 +203,12 @@ cmd_check() {
   else
     pass "Docker is running and the image is built"
     compose "$name" run --rm -T agent sh -c '
-      [ -s "$HOME/.claude/.credentials.json" ] || [ -n "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 3
+      [ -s "$HOME/.claude/.credentials.json" ] || [ -n "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${DEEPSEEK_API_KEY:-}" ] || exit 3
       grep -q skipDangerousModePermissionPrompt "$HOME/.claude/settings.json" 2>/dev/null || exit 4
     ' >/dev/null 2>&1 || rc=$?
     case "$rc" in
       0) pass "logged in, and the permissions warning is accepted" ;;
-      3) warn "no Claude login found. Run: ./semperwake login $name, or set ANTHROPIC_API_KEY" ;;
+      3) warn "no Claude login found. Run: ./semperwake login $name, or set ANTHROPIC_API_KEY or DEEPSEEK_API_KEY" ;;
       4) warn "permissions warning not accepted. Run: ./semperwake login $name" ;;
       *) warn "could not check the login (exit $rc)" ;;
     esac

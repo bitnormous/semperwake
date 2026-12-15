@@ -88,7 +88,7 @@ Nothing enforces these except tests and care, so change every location together:
 | Template substitutions | `install.sh` step 2 and `cmd_new` in `semperwake` |
 | Docker queue and state paths | `compose.yaml` and `cmd_new` in `semperwake` |
 | Watchdog cadence (90s, 120s) | `entrypoint.sh` defaults and the systemd timer in `install.sh` |
-| Model credentials passed to `claude` (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`) | config block and `agent.env` heredoc in `install.sh`, the loop in `claude.sh`, `.env.example` |
+| Model credentials passed to `claude` (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`) | config block and `agent.env` heredoc in `install.sh`, both branches in `claude.sh`, `cmd_check` in `semperwake`, `.env.example` |
 | Which messages expect a reply (`[OWNER-DM]`, `[OWNER-CHAN]`, `[MENTION]`) | `signal-filter.py` and `reply_channel` in `nudger.sh`, both in `install.sh` |
 | Claude Code's usage-limit menu text (`stop and wait for limit to reset`) | `LIMIT` in `claude-state.sh` and `MENU` in `wake.sh`, both in `install.sh` |
 

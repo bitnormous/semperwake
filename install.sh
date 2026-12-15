@@ -75,6 +75,10 @@ DISCORD_BOT_TOKEN="${DISCORD_BOT_TOKEN:-}"
 # unquoted, so one space would break every script that reads it.
 ANTHROPIC_API_KEY="$(printf '%s' "${ANTHROPIC_API_KEY:-}" | tr -d '[:space:]')"   # blank = stored login
 CLAUDE_CODE_OAUTH_TOKEN="$(printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}" | tr -d '[:space:]')"
+# Set = claude talks to DeepSeek's Anthropic-compatible API instead of Anthropic,
+# and every Anthropic credential above is withheld from it.
+DEEPSEEK_API_KEY="$(printf '%s' "${DEEPSEEK_API_KEY:-}" | tr -d '[:space:]')"
+DEEPSEEK_MODEL="$(printf '%s' "${DEEPSEEK_MODEL:-deepseek-flash[1m]}" | tr -d '[:space:]')"
 # ──────────────────────────────────────────────────────────────
 
 EVENT_JSONL="${EVENT_JSONL:-/tmp/${AGENT}-events.jsonl}"
@@ -123,6 +127,11 @@ if [ "$CHAT_PROVIDER" != none ] && [ -z "$SELF_BOT_ID" ]; then
   echo "             itself, and cannot drop its own messages — which means it may"
   echo "             read its own output as new input. Set it in .env."
 fi
+if [ -n "$DEEPSEEK_API_KEY" ]; then
+  say "model: DeepSeek ($DEEPSEEK_MODEL)"
+  [ -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ] \
+    || echo "    NOTE: DEEPSEEK_API_KEY is set, so the Anthropic credential is not used."
+fi
 
 mkdir -p "$WORKSPACE"/{scripts,memory,config} "$UN" "$BIN" "$STATE_DIR"
 
@@ -166,6 +175,8 @@ SLACK_BOT_TOKEN=$SLACK_BOT_TOKEN
 DISCORD_BOT_TOKEN=$DISCORD_BOT_TOKEN
 ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY
 CLAUDE_CODE_OAUTH_TOKEN=$CLAUDE_CODE_OAUTH_TOKEN
+DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY
+DEEPSEEK_MODEL=$DEEPSEEK_MODEL
 EOF
 )
 chmod 600 "$WORKSPACE/agent.env"
@@ -230,9 +241,27 @@ cat > "$WORKSPACE/scripts/claude.sh" <<'SCRIPT'
 # runs. (In Docker, entrypoint.sh has already exported all of agent.env.)
 set -euo pipefail
 source "${1:?usage: claude.sh <agent.env>}"
-for v in ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
-    [ -z "${!v:-}" ] || export "$v"
-done
+if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+    # DeepSeek's Anthropic-compatible endpoint, configured as DeepSeek's Claude Code
+    # guide gives it. The Anthropic credentials are unset, not merely left out: in
+    # Docker the container's environment already holds them, and claude must never
+    # send an Anthropic key to another company's server. ANTHROPIC_AUTH_TOKEN also
+    # outranks a Claude login stored in ~/.claude, so that is never sent either.
+    unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+    export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+    export ANTHROPIC_AUTH_TOKEN="$DEEPSEEK_API_KEY"
+    export ANTHROPIC_MODEL="$DEEPSEEK_MODEL"
+    export ANTHROPIC_DEFAULT_OPUS_MODEL="$DEEPSEEK_MODEL"
+    export ANTHROPIC_DEFAULT_SONNET_MODEL="$DEEPSEEK_MODEL"
+    export ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash
+    export CLAUDE_CODE_SUBAGENT_MODEL=deepseek-flash
+    export CLAUDE_CODE_EFFORT_LEVEL=max
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=786432
+else
+    for v in ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
+        [ -z "${!v:-}" ] || export "$v"
+    done
+fi
 cd "$WORKSPACE"
 exec "$CLAUDE_BIN" --dangerously-skip-permissions
 SCRIPT
@@ -762,9 +791,11 @@ fi
 
 PANE="$(tmux capture-pane -p -t "$SESSION" 2>/dev/null || true)"
 
-# 3. login — a human-only fix, so alert rather than thrash the unit
-if printf '%s' "$PANE" | grep -qiE 'invalid api key|/login|please run .*login|authentication_error|credit balance|select login method|paste code here|custom api key'; then
-    alert login-expired "Claude login/credential problem — the agent cannot think until a human runs 'tmux attach -t $SESSION' and re-authenticates" 3600
+# 3. login — a human-only fix, so alert rather than thrash the unit. An empty
+# account is one too: DeepSeek documents HTTP 402 as "Insufficient Balance", and
+# claude shows it once, unretried, as "API Error: 402 Insufficient Balance".
+if printf '%s' "$PANE" | grep -qiE 'invalid api key|/login|please run .*login|authentication_error|credit balance|insufficient balance|select login method|paste code here|custom api key'; then
+    alert login-expired "Claude login, key or account balance problem — the agent cannot think until a human fixes it (tmux attach -t $SESSION)" 3600
     exit 0
 fi
 if printf '%s' "$PANE" | grep -qi 'yes, i accept'; then
