@@ -223,7 +223,10 @@ tmux display-message -p -t "$SESSION" '#{session_created}'
 ### A usage limit looks like a quiet agent, and every remedy makes it worse
 
 At a usage limit `claude` is alive, its session exists, and its pane changes whenever a nudge
-lands. Every check passes, and nobody hears back. The default remedies make it worse:
+lands. Every check passes, and nobody hears back. In one real case an agent's Claude account hit its
+weekly limit, and every wake failed within seconds with `You've hit your weekly limit · resets …`.
+The watchdog logged `ok` every two minutes while the owner's messages went unanswered. The default
+remedies make it worse:
 
 - A nudge types `.` and Enter into whatever `claude` shows. Claude Code 2.1 can show a menu at a
   limit, with options such as "Add funds to continue" and "Upgrade your plan" next to "Stop and wait
@@ -243,9 +246,24 @@ AGENT_ENV=<workspace>/agent.env <workspace>/scripts/claude-state.sh
 # limited  1793890860  3pm (Europe/London)  474d08d42f06fc35
 ```
 
+Only a message that no later output (`● `) or finished login has followed counts, because the
+message stays on screen after the limit lifts or the account changes.
+
 It matches the wording of Claude Code 2.1, which isn't a stable interface. The tests cover it with
 stubbed panes and a real tmux pane printing the same text, not a real limit. If a limit goes by
 without a `held for the usage limit` line in the nudger's log, check the wording first.
+
+### A typed `/login` stays on screen and reads as an expired login
+
+After a successful `/login`, the pane still shows `❯ /login`. A login check that matches `/login`
+anywhere alerts "credential problem" about an agent that has just been fixed. Found by running the
+account switch against the real `claude`.
+
+**The check:** leave typed lines out before matching error text.
+
+```bash
+tmux capture-pane -p -t "$SESSION" | grep -v '^❯ /' | grep -qiE 'please run .*login|invalid api key'
+```
 
 ---
 

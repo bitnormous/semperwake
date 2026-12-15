@@ -38,8 +38,15 @@ case "$1" in
   has-session)   [ -z "${FAKE_NO_SESSION:-}" ] ;;
   kill-session)  echo "kill-session" >> "${TMUX_LOG:-/dev/null}" ;;
   display-message) echo "${FAKE_SESSION_CREATED:-}" ;;
-  capture-pane)  printf '%s' "${FAKE_PANE:-agent loop queue cursor idle}" ;;
-  send-keys)     echo "${*:4}" >> "${SENDKEYS_LOG:?}" ;;
+  # FAKE_SCREENS is a directory of numbered screens: each Enter moves on to the
+  # next one that exists, so a test can walk through a sequence like /login.
+  capture-pane)  if [ -n "${FAKE_SCREENS:-}" ]; then cat "$FAKE_SCREENS/$(cat "$FAKE_SCREENS/at" 2>/dev/null || echo 1)"
+                 else printf '%s' "${FAKE_PANE:-agent loop queue cursor idle}"; fi ;;
+  send-keys)     echo "${*:4}" >> "${SENDKEYS_LOG:?}"
+                 if [ -n "${FAKE_SCREENS:-}" ] && [ "${!#}" = Enter ]; then
+                   n=$(( $(cat "$FAKE_SCREENS/at" 2>/dev/null || echo 1) + 1 ))
+                   [ -f "$FAKE_SCREENS/$n" ] && echo "$n" > "$FAKE_SCREENS/at"
+                 fi; exit 0 ;;
   list-clients)  [ -n "${FAKE_ATTACHED:-}" ] && echo client ; exit 0 ;;
   *)             exit 0 ;;
 esac
@@ -121,6 +128,7 @@ assert_file "runner"                   "$H1/solo/scripts/run.sh"
 assert_file "nudger"                   "$H1/solo/scripts/nudger.sh"
 assert_file "watchdog"                 "$H1/solo/scripts/watchdog.sh"
 assert_file "notify"                   "$H1/solo/scripts/notify.sh"
+assert_file "relogin"                  "$H1/solo/scripts/relogin.sh"
 assert_file "signal filter"            "$H1/solo/scripts/signal-filter.py"
 assert_file "MEMORY.md seeded"         "$H1/solo/MEMORY.md"
 assert_file "bootstrap helper"         "$H1/.local/bin/solo-bootstrap"
@@ -131,7 +139,7 @@ assert_nofile "NO listener unit"       "$H1/.config/systemd/user/solo-listener.s
 assert_nofile "NO nudger unit"         "$H1/.config/systemd/user/solo-nudger.service"
 assert_nofile "NO listener script"     "$H1/solo/scripts/slack-listener.mjs"
 
-for f in claude.sh run.sh nudger.sh watchdog.sh notify.sh typing.sh claude-state.sh wake.sh; do
+for f in claude.sh run.sh nudger.sh watchdog.sh notify.sh typing.sh claude-state.sh wake.sh relogin.sh; do
   bash -n "$H1/solo/scripts/$f" && ok "generated $f parses" || bad "generated $f parses"
 done
 bash -n "$H1/.local/bin/solo-bootstrap" && ok "solo-bootstrap parses" || bad "solo-bootstrap parses"
@@ -597,6 +605,13 @@ R="$(wd 'Bypass Permissions mode  No, exit  Yes, I accept')"
 assert_contains "bypass warning alerts" "$R" "ALERT[bypass-unaccepted]"
 assert_lacks "bypass warning is not re-armed" "$R" "re-armed"
 
+# A finished /login leaves the typed command on screen, which is not an expired login.
+rm -rf "$SANDBOX/state-nova/watchdog"
+R="$(wd '❯ /login
+  ⎿  Login successful
+❯ nova loop idle')"
+assert_lacks "a typed /login on screen is not an expired login" "$R" "ALERT[login-expired]"
+
 # alert dedupe: the same fault twice in a row must page once
 rm -rf "$SANDBOX/state-nova/watchdog"
 wd 'Invalid API key · Please run /login' >/dev/null
@@ -605,7 +620,7 @@ assert_contains "repeat alert is deduped" \
 
 # claude is running but can't think. Re-pasting the prompt would skip the queue
 # backlog, so none of these may reach the re-arm or restart paths by accident.
-wdclean() { rm -rf "$SANDBOX/state-nova/watchdog" "$SANDBOX/state-nova/claude"; : > "$SK"; }
+wdclean() { rm -rf "$SANDBOX/state-nova/watchdog" "$SANDBOX/state-nova/claude" "$SANDBOX/state-nova/relogin"; : > "$SK"; }
 wdclean
 R="$(wd "You've hit your limit · resets Dec 31, 2099, 3pm (UTC)")"
 assert_contains "a usage limit alerts with the reset time" "$R" "resets Dec 31, 2099, 3pm (UTC)"
@@ -669,6 +684,173 @@ R="$(wd 'Conversation too long. Press esc twice to go up a few messages and try 
 assert_contains "a failed compaction alerts"     "$R" "ALERT[context-full]"
 assert_contains "a failed compaction restarts"   "$R" "restarting"
 wdclean
+
+# While the agent is paused at a usage limit, relogin.sh offers the owner an account
+# switch over chat and drives /login itself, so these walk that conversation end to end.
+RJ="$SANDBOX/relogin-events.jsonl"; : > "$RJ"
+RENV="$SANDBOX/relogin.env"; sed "s|^EVENT_JSONL=.*|EVENT_JSONL=$RJ|" "$DW/agent.env" > "$RENV"
+RS="$SANDBOX/screens"; RCL="$SANDBOX/relogin-curl.log"; RLS="$SANDBOX/state-disc/relogin"
+OWNER=123456789012345678
+LIMITLINE="  ⎿  You've hit your weekly limit · resets Dec 31, 2099, 3pm (UTC)"
+STATE_ID="AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+URL1="https://claude.com/cai/oauth/authorize?code=true&client_id=x&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Fo"
+URL2="auth%2Fcode%2Fcallback&code_challenge=Zz9_-&code_challenge_method=S256&state=$STATE_ID"
+SCR_LIMIT="● On it.
+$LIMITLINE
+❯ "
+SCR_PICK="   Select login method:
+   ❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise
+     2. Anthropic Console account · API usage billing"
+SCR_URL="   Browser didn't open? Use the url below to sign in
+$URL1
+$URL2
+   Paste code here if prompted >"
+SCR_OK="   Logged in as tester@example.com
+   Login successful. Press Enter to continue…"
+SCR_BACK="$LIMITLINE
+  ⎿  Login successful
+❯ loop resumed"
+screens() { # screens <screen>... — the stub walks these in order, one per Enter
+  rm -rf "$RS"; mkdir -p "$RS"; local i=1 x
+  for x in "$@"; do printf '%s\n' "$x" > "$RS/$i"; i=$((i+1)); done
+}
+rl() {
+  env AGENT_ENV="$RENV" FAKE_SCREENS="$RS" PATH="$STUB:$PATH" SENDKEYS_LOG="$SK" CURL_LOG="$RCL" \
+      RELOGIN_POLL_SECS=0 bash "$DW/scripts/relogin.sh" "$@" 2>&1
+}
+rwd() {
+  env AGENT_ENV="$RENV" FAKE_SCREENS="$RS" PATH="$STUB:$PATH" SENDKEYS_LOG="$SK" CURL_LOG="$RCL" \
+      SYSTEMCTL_LOG="$SANDBOX/sc.log" RELOGIN_POLL_SECS=0 bash "$DW/scripts/watchdog.sh" 2>&1
+}
+dm() { printf '{"provider":"discord","kind":"message","channel":"111","channel_type":"dm","user":"%s","text":"%s"}' "${2:-$OWNER}" "$1"; }
+
+rclean() { rm -rf "$RLS" "$SANDBOX/state-disc/watchdog" "$SANDBOX/state-disc/claude"; }
+rclean; : > "$SK"; : > "$RCL"
+screens "$SCR_LIMIT" "$SCR_PICK" "$SCR_URL" "$SCR_OK" "$SCR_BACK"
+R="$(rwd)"
+assert_contains "the weekly limit pauses the agent" "$R" "usage limit: paused until 2099-12-31"
+assert_contains "the owner hears about the limit" "$(cat "$RCL")" "hit the Claude usage limit (resets Dec 31, 2099, 3pm (UTC))"
+assert_contains "the owner is asked to switch account" "$(cat "$RCL")" "switch to another Claude account instead of waiting"
+assert_lacks "a usage limit is not re-armed" "$R" "re-armed"
+assert_eq "the offer waits for an answer" "$(cat "$RLS/stage" 2>/dev/null)" "offered"
+rwd >/dev/null
+assert_eq "the offer is made once per limit" "$(grep -c 'switch to another Claude account' "$RCL")" "1"
+
+rl reply "$(dm yes 999)" >/dev/null
+assert_eq "someone else's yes is handed back" "$?" "1"
+rl reply "$(dm 'what happened?')" >/dev/null
+assert_eq "other owner messages are handed back before the link" "$?" "1"
+
+: > "$SK"
+rl reply "$(dm 'Yes!')" >/dev/null
+assert_contains "yes opens claude's /login" "$(cat "$SK")" "/login"
+assert_eq "the subscription method is picked" "$(cat "$RS/at")" "3"
+assert_contains "the sign-in link is sent whole" "$(cat "$RCL")" "$URL1$URL2"
+assert_eq "the switch waits for the code" "$(cat "$RLS/stage" 2>/dev/null)" "awaiting"
+
+R="$(rwd)"
+assert_contains "an open sign-in screen is the switch, not an expired login" "$R" "account switch in progress"
+assert_lacks "no login-expired alert during the switch" "$R" "ALERT[login-expired]"
+
+# The nudger's "." would land in the sign-in screen and be submitted as the code.
+: > "$SK"
+( export AGENT_ENV="$RENV" SENDKEYS_LOG="$SK" PATH="$STUB:$PATH" FAKE_SCREENS="$RS" CURL_LOG="$RCL" RELOGIN_POLL_SECS=0
+  bash "$DW/scripts/nudger.sh" > "$SANDBOX/relogin-nudger.out" 2>&1 ) &
+NP=$!
+sleep 1
+printf '%s\n' "$(dm 'are you there?')" "$(dm 'hi' 555)" >> "$RJ"
+sleep 2
+kill $NP 2>/dev/null; wait $NP 2>/dev/null
+assert_eq "nothing is typed into an open sign-in screen" "$(cat "$SK")" ""
+assert_contains "messages are held while it is open" "$(cat "$SANDBOX/relogin-nudger.out")" "held while the sign-in screen is open"
+
+: > "$RCL"
+rl reply "$(dm "abcdefghijklmnopqrstuvwxyz#OLDSTATEoldstateOLDSTATE00")" >/dev/null
+assert_contains "a code from an older link is refused" "$(cat "$RCL")" "older sign-in link"
+assert_eq "a code from an older link is not typed" "$(cat "$SK")" ""
+
+CODE="s3cretC0deAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+printf '%s\n' "$(dm "$CODE#$STATE_ID")" >> "$RJ"
+QSIZE="$(wc -c < "$RJ")"; : > "$RCL"
+rl reply "$(dm "$CODE#$STATE_ID")" >/dev/null
+assert_contains "the code is typed into the sign-in screen" "$(cat "$SK")" "-l $CODE#$STATE_ID"
+assert_contains "the owner hears the switch worked" "$(cat "$RCL")" "is back (Logged in as tester@example.com)"
+assert_contains "claude is told to keep its backlog" "$(cat "$SK")" "Do NOT reset the cursor"
+assert_nofile "the switch is finished" "$RLS/stage"
+assert_lacks "the used code is scrubbed from the queue" "$(cat "$RJ")" "$CODE"
+assert_eq "scrubbing keeps the queue's byte offsets" "$(wc -c < "$RJ")" "$QSIZE"
+
+: > "$RCL"
+R="$(rwd)"
+assert_lacks "a limit before a finished login is history" "$R" "usage limit"
+assert_eq "no new offer after the switch" "$(cat "$RCL")" ""
+
+screens "$SCR_URL" "   OAuth error: That code wasn't accepted. Sign in again to get a new code.
+   Press Enter to retry."
+mkdir -p "$RLS"; echo awaiting > "$RLS/stage"; echo "$STATE_ID" > "$RLS/oauth-state"; date +%s > "$RLS/since"
+: > "$SK"; : > "$RCL"
+rl reply "$(dm "wrongcodewrongcodewrongcode#$STATE_ID")" >/dev/null
+assert_contains "a refused code is reported" "$(cat "$RCL")" "sign-in failed: OAuth error: That code"
+assert_contains "the error screen is closed" "$(cat "$SK")" "Escape"
+assert_eq "a refused code goes back to the offer" "$(cat "$RLS/stage")" "offered"
+
+screens "$SCR_URL"; echo awaiting > "$RLS/stage"; echo 0 > "$RLS/since"
+: > "$SK"; : > "$RCL"
+rl tick >/dev/null
+assert_contains "an unanswered sign-in screen is closed" "$(cat "$SK")" "Escape"
+assert_contains "the owner hears the link expired" "$(cat "$RCL")" "expired unused"
+
+rclean; screens "$SCR_LIMIT"; : > "$RCL"
+rwd >/dev/null
+rl reply "$(dm No)" >/dev/null
+assert_contains "no is acknowledged" "$(cat "$RCL")" "carry on when the limit resets"
+assert_eq "no is remembered" "$(cat "$RLS/stage" 2>/dev/null)" "declined"
+: > "$RCL"; rwd >/dev/null
+assert_eq "a declined limit is not offered again" "$(cat "$RCL")" ""
+rl reply "$(dm 'can you check the logo?')" >/dev/null
+assert_eq "after no, other messages go to the agent" "$?" "1"
+screens "$SCR_LIMIT" "$SCR_PICK" "$SCR_URL"
+rl reply "$(dm yes)" >/dev/null
+assert_eq "a later yes still switches" "$(cat "$RLS/stage" 2>/dev/null)" "awaiting"
+screens "$SCR_LIMIT"; rm -rf "$RLS"
+
+rclean; screens "$LIMITLINE
+● All caught up. Next wake in 600s.
+❯ "
+assert_lacks "a limit followed by claude output is history" "$(rwd)" "usage limit"
+
+# The offer comes after an alert, and its question is not repeated for the same limit
+# on every failed wake. When the limit has gone, the offer is withdrawn.
+rclean; screens "$SCR_LIMIT"; rwd >/dev/null
+screens "● All caught up. Next wake in 600s.
+❯ "
+rwd >/dev/null
+assert_nofile "a lifted limit withdraws the offer" "$RLS/offered"
+
+# Enter in claude's limit menu picks the highlighted option, and some spend money.
+rclean; screens "$LIMITLINE
+❯ 1. Stop and wait for limit to reset
+  2. Add funds to continue with usage credits"
+rwd >/dev/null; : > "$SK"; : > "$RCL"
+rl reply "$(dm yes)" >/dev/null
+assert_lacks "a yes never types /login into the limit menu" "$(cat "$SK")" "/login"
+assert_contains "the limit menu gets Escape" "$(cat "$SK")" "Escape"
+assert_contains "the owner hears the menu is stuck" "$(cat "$RCL")" "limit menu won't close"
+assert_eq "a stuck menu leaves the offer open" "$(cat "$RLS/stage" 2>/dev/null)" "offered"
+
+rclean; screens "$LIMITLINE                                        │.claude/skills/notes.md
+❯ "
+R="$(rwd)"
+assert_contains "a limit beside another pane is read" "$R" "resets Dec 31, 2099, 3pm (UTC))"
+assert_lacks "the neighbouring pane is cut off" "$R" "│"
+rclean
+
+# Tier 1 has no chat to answer in, so the limit is recorded for a human instead.
+env AGENT_ENV="$H1/solo/agent.env" FAKE_PANE="$LIMITLINE" PATH="$STUB:$PATH" SENDKEYS_LOG="$SK" \
+    SYSTEMCTL_LOG="$SANDBOX/sc.log" bash "$H1/solo/scripts/watchdog.sh" >/dev/null 2>&1
+assert_contains "tier 1 records the limit for a human" \
+  "$(cat "$SANDBOX/state-solo/notify.log" 2>/dev/null)" "use /login"
+assert_nofile "tier 1 waits on no chat reply" "$SANDBOX/state-solo/relogin/stage"
 
 # ═════════════════════════ 10. container supervision ═════════════════════════
 section "10. Container supervision (SUPERVISOR=container)"

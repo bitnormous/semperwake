@@ -50,7 +50,7 @@ The first image build takes several minutes. `docker build` needs no buildx.
 
 ### Generated files: edit the source
 
-`claude.sh`, `run.sh`, `nudger.sh`, `watchdog.sh`, `notify.sh`, `typing.sh`, `claude-state.sh`, `wake.sh`, `signal-filter.py`, the listeners and the
+`claude.sh`, `run.sh`, `nudger.sh`, `watchdog.sh`, `notify.sh`, `typing.sh`, `claude-state.sh`, `wake.sh`, `relogin.sh`, `signal-filter.py`, the listeners and the
 `<agent>-attach` and `<agent>-bootstrap` helpers **do not exist in this repo as files**. They are
 heredocs in `install.sh`, written to `<workspace>/scripts/` and `~/.local/bin/` at install time.
 
@@ -83,6 +83,9 @@ Nothing enforces these except tests and care, so change every location together:
 |---|---|
 | Prompt placeholders `<OWNER_NAME\|FILL IN\|ONE PARAGRAPH>` | `PLACEHOLDERS` in `semperwake`, `placeholders` in `docker/entrypoint.sh`, the template, and the `fill` helper and `sed` in tests |
 | Human-only screens: `select login method`, `paste code here`, `yes, i accept`, `custom api key` | `run.sh` and `watchdog.sh`, both in `install.sh` |
+| `/login` screens: `select login method`, `paste code here`, `login successful`, `oauth error`, `esc to interrupt` | `relogin.sh`, plus `login successful` in `CLEAR` in `claude-state.sh`, both in `install.sh` |
+| Usage-limit text `You've hit your … limit` | `LIMIT` in `claude-state.sh` and the usage-limit fixtures in tests |
+| While `relogin/stage` is `awaiting`, nothing types into the pane | the nudger's `relogin.sh reply` hook and the watchdog's early exit, both in `install.sh` |
 | Paste delay (25s) must stay below the watchdog's boot grace (60s) | `run.sh` and check 6 in `watchdog.sh` |
 | `IDLE_STALL_SECS` (2400) must exceed the longest idle wake (600s) | `.env.example`, `install.sh`, the prompt |
 | Template substitutions | `install.sh` step 2 and `cmd_new` in `semperwake` |
@@ -90,7 +93,7 @@ Nothing enforces these except tests and care, so change every location together:
 | Watchdog cadence (90s, 120s) | `entrypoint.sh` defaults and the systemd timer in `install.sh` |
 | Model credentials passed to `claude` (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`) | config block and `agent.env` heredoc in `install.sh`, both branches in `claude.sh`, `cmd_check` in `semperwake`, `.env.example` |
 | Which messages expect a reply (`[OWNER-DM]`, `[OWNER-CHAN]`, `[MENTION]`) | `signal-filter.py` and `reply_channel` in `nudger.sh`, both in `install.sh` |
-| Claude Code's usage-limit menu text (`stop and wait for limit to reset`) | `LIMIT` in `claude-state.sh` and `MENU` in `wake.sh`, both in `install.sh` |
+| Claude Code's usage-limit menu text (`stop and wait for limit to reset`) | `LIMIT` in `claude-state.sh`, `MENU` in `wake.sh` and `menu_open` in `relogin.sh`, all in `install.sh` |
 
 ## Code style
 

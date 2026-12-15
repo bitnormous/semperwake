@@ -444,7 +444,9 @@ cat > "$WORKSPACE/scripts/claude-state.sh" <<'SCRIPT'
 # with one of claude's own messages: the agent's prose can mention "usage limit
 # reached" too. A line the watchdog has acted on is listed in claude/handled and
 # skipped, because an old limit message stays on screen after the limit lifts, and
-# acting on it again would pause an agent that is working.
+# acting on it again would pause an agent that is working. For the same reason a
+# message counts only until claude answers again ("● ") or a /login succeeds: after
+# relogin.sh switches account, the limit line stays on screen until the reset.
 set -uo pipefail
 source "${AGENT_ENV:?AGENT_ENV not set}"
 DIR="${STATE_DIR:-/tmp/$AGENT-state}/claude"; mkdir -p "$DIR"
@@ -459,12 +461,14 @@ now = int(time.time())
 
 # Wording from Claude Code 2.1. It is not a stable interface: if claude changes it,
 # these stop matching and the agent falls back to the frozen-pane check.
-LIMIT = re.compile(r"^[^A-Za-z]*(you.ve hit your limit|usage limit reached|claude (ai )?usage limit reached"
+# "You.ve hit your weekly limit" is the weekly form, seen on a real pane.
+LIMIT = re.compile(r"^[^A-Za-z]*(you.ve hit your (\w+ ){0,3}limit|usage limit reached|claude (ai )?usage limit reached"
                    r"|your limit will reset|you.re out of (usage credits|extra usage)"
                    r"|stop and wait for limit to reset)", re.I)
 ERROR = re.compile(r"^[^A-Za-z]*(api error|prompt is too long|conversation too long|request timed out"
                    r"|repeated 529|server is temporarily limiting requests|connection error)", re.I)
 FULL  = re.compile(r"prompt is too long|conversation too long", re.I)
+CLEAR = re.compile(r"^● |login successful", re.I)
 
 lines = sys.stdin.buffer.read().decode("utf-8", "replace").splitlines()
 seen, sigs = {}, []
@@ -476,8 +480,11 @@ try:
     handled = set(open(os.path.join(state_dir, "handled")).read().split())
 except OSError:
     handled = set()
+def failed(l):
+    return LIMIT.search(l) or ERROR.search(l)
 tail = [i for i, l in enumerate(lines) if l.strip()][-20:]
-hits = [i for i in tail if sigs[i] not in handled and (LIMIT.search(lines[i]) or ERROR.search(lines[i]))]
+over = max([i for i, l in enumerate(lines) if CLEAR.search(l) and not failed(l)] or [-1])
+hits = [i for i in tail if i > over and sigs[i] not in handled and failed(lines[i])]
 
 def out(state, until=0, detail="-", keys="-"):
     detail = re.sub(r"\s+", " ", detail).strip()[:200] or "-"
@@ -699,8 +706,15 @@ while [ ! -f "$EVENT_JSONL" ]; do
 done                                           # appears must not look healthy
 log "watching $EVENT_JSONL"
 log "actionable pattern: $PAT"
+RL="${STATE_DIR:-/tmp/$AGENT-state}/relogin"
 tail -n0 -F "$EVENT_JSONL" 2>/dev/null | while IFS= read -r line; do
     printf '%s' "$line" | grep -qE "$PAT" || continue
+    # During an account switch relogin.sh answers the owner, and while its sign-in
+    # screen is open it holds everything: a "." typed there is submitted as the code.
+    # It goes first, because held() would answer the owner's "yes" with the limit notice.
+    if [ -f "$RL/stage" ] && AGENT_ENV="$AGENT_ENV" "$WORKSPACE/scripts/relogin.sh" reply "$line"; then
+        continue
+    fi
     held "$line" && continue
     show_typing "$line"   # before nudge, so a debounced message still shows it
     nudge "$(printf '%s' "$line" | cut -c1-140)"
@@ -717,7 +731,8 @@ cat > "$WORKSPACE/scripts/watchdog.sh" <<'SCRIPT'
 #   2. tmux session missing         -> restart the unit
 #   3. login/auth expired, or the
 #      bypass warning unanswered    -> ALERT (only a human can fix this)
-#   4. claude can't think           -> usage limit: pause, wake after the reset;
+#   4. claude can't think           -> usage limit: pause, offer the owner an account
+#                                      switch (relogin.sh), wake after the reset;
 #                                      API errors: wake with backoff, then alert;
 #                                      context full: /compact, then restart
 #   5. pane byte-identical too long -> loop frozen: re-bootstrap, else restart
@@ -790,11 +805,25 @@ if ! tmux has-session -t "$SESSION" 2>/dev/null; then
 fi
 
 PANE="$(tmux capture-pane -p -t "$SESSION" 2>/dev/null || true)"
+RL="${STATE_DIR:-/tmp/$AGENT-state}/relogin"
+RELOGIN="$WORKSPACE/scripts/relogin.sh"
+
+# An account switch is under way: relogin.sh opened the sign-in screen and is waiting
+# for the owner's code. Check 3 would read that screen as an expired login and check 6
+# would paste the prompt into it, so hand the pass to relogin.sh, which times it out.
+if [ "$(cat "$RL/stage" 2>/dev/null)" = awaiting ]; then
+    AGENT_ENV="$AGENT_ENV" "$RELOGIN" tick
+    log "account switch in progress"
+    exit 0
+fi
 
 # 3. login — a human-only fix, so alert rather than thrash the unit. An empty
 # account is one too: DeepSeek documents HTTP 402 as "Insufficient Balance", and
 # claude shows it once, unretried, as "API Error: 402 Insufficient Balance".
-if printf '%s' "$PANE" | grep -qiE 'invalid api key|/login|please run .*login|authentication_error|credit balance|insufficient balance|select login method|paste code here|custom api key'; then
+# A typed command stays on screen as "❯ /login" after a login has finished, so
+# typed lines don't count.
+if printf '%s\n' "$PANE" | grep -v '^❯ /' \
+        | grep -qiE 'invalid api key|/login|please run .*login|authentication_error|credit balance|insufficient balance|select login method|paste code here|custom api key'; then
     alert login-expired "Claude login, key or account balance problem — the agent cannot think until a human fixes it (tmux attach -t $SESSION)" 3600
     exit 0
 fi
@@ -825,6 +854,9 @@ case "${cstate:-ok}" in
             when=""; [ "$cdetail" = - ] || when=" (resets $cdetail)"
             alert usage-limit "hit the Claude usage limit$when. Messages wait in the queue, their senders get an automatic reply, and the agent resumes after the reset" 60
         fi
+        # Another Claude account ends the pause sooner. relogin.sh asks the owner once
+        # per limit, and tries again next pass if the question wasn't delivered.
+        AGENT_ENV="$AGENT_ENV" "$RELOGIN" offer "$cdetail"
         log "usage limit: paused until $(date -u -d "@$cuntil" +%FT%TZ 2>/dev/null || echo "$cuntil")"
         exit 0
     fi
@@ -881,6 +913,10 @@ case "${cstate:-ok}" in
         rm -f "$CS/error-tries" "$CS/error-seen" "$CS/degraded"
     fi
     [ -f "$CS/compacted" ] && quiet_since "$CS/compacted" && rm -f "$CS/compacted"
+    # The limit is over, by its reset or a /login, so an account switch is moot.
+    if [ -e "$RL/stage" ] || [ -e "$RL/offered" ]; then
+        AGENT_ENV="$AGENT_ENV" "$RELOGIN" clear
+    fi
     ;;
 esac
 
@@ -913,6 +949,260 @@ if [ "$((now - ${created:-0}))" -ge 60 ] && ! printf '%s' "$PANE" | grep -qiE "$
     [ -x "$BOOTSTRAP_CMD" ] && "$BOOTSTRAP_CMD" && log "bootstrap re-armed"
 fi
 log "ok"
+SCRIPT
+
+# ── 7b. relogin: switch claude to another account over chat when a usage limit hits
+say "writing scripts/relogin.sh"
+cat > "$WORKSPACE/scripts/relogin.sh" <<'SCRIPT'
+#!/bin/bash
+# Switches claude to another Claude account over chat when a usage limit blocks it.
+# Claude can't take part: every turn fails, so this is plain shell driving the same
+# /login screens a human would, with notify.sh carrying the conversation.
+#
+#   offer <reset time>  watchdog: ask the owner once per limit whether to switch
+#   reply <event line>  nudger:   act on the owner's yes, no or sign-in code
+#   tick                watchdog: close a sign-in screen nobody answered
+#   clear               watchdog: the limit has gone, so withdraw the offer
+#
+# reply exits 0 when it took the message, and the nudger then leaves the session
+# alone; 1 hands it back. While the sign-in screen is open it takes EVERY message,
+# because a "." typed there would be submitted as the code.
+set -uo pipefail
+source "${AGENT_ENV:?AGENT_ENV not set}"
+RL="${STATE_DIR:-/tmp/$AGENT-state}/relogin"; mkdir -p "$RL"
+POLL="${RELOGIN_POLL_SECS:-1}"
+TIMEOUT="${RELOGIN_TIMEOUT_SECS:-1800}"
+log()   { echo "$(date -u +%FT%TZ) [$AGENT-relogin] $*"; }
+tell()  { AGENT_ENV="$AGENT_ENV" "$WORKSPACE/scripts/notify.sh" "$1" >/dev/null; }
+pane()  { tmux capture-pane -p -J -t "$SESSION" 2>/dev/null | sed 's/[[:space:]]*$//'; }
+keys()  { tmux send-keys -t "$SESSION" "$@"; }
+stage() { cat "$RL/stage" 2>/dev/null; }
+set_stage() { echo "$1" > "$RL/stage"; date +%s > "$RL/since"; }
+words() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[[:space:].!]*$//'; }
+# MENU in wake.sh. Blank lines dropped first, as there, so a part-filled screen still
+# shows the menu in its last lines.
+menu_open() { pane | grep -v '^$' | tail -n 30 | grep -qi 'stop and wait for limit to reset'; }
+
+# The watchdog's tick and the nudger's reply can overlap, and only one may drive the
+# screen. A lock older than any single step was left by a killed run.
+lock() {
+    local l="$RL/.lock"
+    if [ -d "$l" ] && [ "$(($(date +%s) - $(stat -c %Y "$l" 2>/dev/null || echo 0)))" -gt 300 ]; then
+        rm -rf "$l"
+    fi
+    mkdir "$l" 2>/dev/null || return 1
+    trap 'rm -rf "$RL/.lock"' EXIT
+}
+
+wait_for() { # wait_for <ERE> <tries> — succeed once the pane matches
+    local i
+    for ((i = 0; i < $2; i++)); do
+        pane | grep -qiE "$1" && return 0
+        sleep "$POLL"
+    done
+    return 1
+}
+
+# Escape takes a moment to close the dialog, and keys sent before then land in it.
+close_dialog() {
+    local i
+    keys Escape
+    for ((i = 0; i < 10; i++)); do
+        pane | grep -qiE 'paste code here|oauth error|select login method' || return 0
+        sleep "$POLL"
+    done
+}
+
+# Only the owner can switch the account, and only where the question was asked:
+# their DM, or ALERT_CHANNEL when alerts go there instead.
+owner_text() { # owner_text <event line>
+    printf '%s' "$1" | python3 -c '
+import json,sys
+owner,alert=sys.argv[1:]
+e=json.load(sys.stdin)
+if e.get("kind","message")!="message" or e.get("is_bot") or not owner or e.get("user")!=owner: sys.exit(1)
+if e.get("channel_type")!="dm" and not (alert and e.get("channel")==alert): sys.exit(1)
+print((e.get("text") or "").strip())' "${OWNER_ID:-}" "${ALERT_CHANNEL:-}" 2>/dev/null
+}
+
+# The sign-in URL. Claude breaks it across lines, so rejoin until the first line
+# that isn't more of it.
+login_url() {
+    pane | awk '/^https:\/\/[^ ]*oauth/ { u = $0; g = 1; next }
+                g && /^[A-Za-z0-9%&=_.+~:\/?-]+$/ { u = u $0; next }
+                g { g = 0 }
+                END { print u }'
+}
+
+# The used code stays in the queue file. Overwrite it at the same length, because
+# the cursor and the nudger's tail both count bytes.
+scrub() { # scrub <code#state>
+    CODE="${1%%#*}" python3 -c '
+import os,sys
+code=os.environ["CODE"].encode()
+with open(sys.argv[1],"r+b") as f:
+    data=f.read(); i=data.find(code)
+    while i!=-1:
+        f.seek(i); f.write(b"X"*len(code)); i=data.find(code,i+1)' "$EVENT_JSONL" 2>/dev/null \
+      || log "could not scrub the code from $EVENT_JSONL"
+}
+
+# The watchdog has just sent its usage-limit alert, so this only asks the question.
+# One limit is keyed by its reset time, which stays the same on every failed wake;
+# "-" when claude printed none.
+offer() { # offer <reset time or ->
+    local h; h="$(printf '%s' "$1" | md5sum | cut -c1-12)"
+    [ "$(cat "$RL/offered" 2>/dev/null)" = "$h" ] && return 0
+    if [ "${CHAT_PROVIDER:-none}" = none ]; then
+        # No chat to answer in. notify.sh keeps this in notify.log.
+        tell "🔑 $AGENT: to switch to another Claude account before the reset, run 'tmux attach -t $SESSION' and use /login." \
+          && echo "$h" > "$RL/offered"
+        return 0
+    fi
+    tell "🔑 $AGENT: want to switch to another Claude account instead of waiting for the reset? Reply yes and I'll send a sign-in link, or no to wait." \
+      || { log "offer not delivered; retrying next pass"; return 1; }
+    echo "$h" > "$RL/offered"
+    set_stage offered
+    log "offered an account switch (limit resets $1)"
+}
+
+start_login() {
+    local url st i
+    # claude can be showing its usage-limit menu, where Enter picks the highlighted
+    # option, and some options spend money. Close it as wake.sh does, and type
+    # nothing while it stays open.
+    if menu_open; then
+        keys Escape; sleep "$POLL"
+        if menu_open; then
+            tell "⚠️ $AGENT: Claude's usage-limit menu won't close, so I can't open the sign-in screen. Run 'tmux attach -t $SESSION', choose 'Stop and wait for limit to reset', then use /login."
+            log "limit menu still open; not typing /login"; return 1
+        fi
+    fi
+    # Typed into a running turn, /login would queue behind it. Limited turns end in
+    # seconds, so a short wait finds the prompt idle.
+    for ((i = 0; i < 30; i++)); do
+        pane | grep -qi 'esc to interrupt' || break
+        sleep "$POLL"
+    done
+    keys "/login"; sleep 0.2; keys Enter     # two calls: see the nudger
+    # Claude asks for the login method first. The subscription is option 1, the default.
+    if wait_for 'select login method|paste code here' 20 && pane | grep -qi 'select login method'; then
+        pane | grep -qiE '❯ *1\. *claude account' && keys Enter
+    fi
+    if ! wait_for 'paste code here' 20; then
+        keys Escape
+        tell "⚠️ $AGENT: Claude's sign-in screen didn't open. Reply yes to try again, or run 'tmux attach -t $SESSION' and use /login."
+        log "sign-in screen did not open"; return 1
+    fi
+    url="$(login_url)"
+    st="$(printf '%s' "$url" | grep -o 'state=[A-Za-z0-9_-]*' | cut -d= -f2)"
+    if [ -z "$st" ] || ! printf '%s' "$url" | grep -q 'code_challenge='; then
+        keys Escape
+        tell "⚠️ $AGENT: couldn't read the sign-in link. Reply yes to try again, or run 'tmux attach -t $SESSION' and use /login."
+        log "sign-in link unreadable"; return 1
+    fi
+    if ! tell "🔑 Sign in with the Claude account $AGENT should use, then reply here with the code the page shows. I'll wait $((TIMEOUT / 60)) minutes.
+$url"; then
+        keys Escape; log "sign-in link not delivered"; return 1
+    fi
+    echo "$st" > "$RL/oauth-state"
+    set_stage awaiting
+    log "sign-in link sent"
+}
+
+submit_code() { # submit_code <code#state>
+    local who err
+    if ! pane | grep -qi 'paste code here'; then
+        set_stage offered
+        tell "⚠️ $AGENT: the sign-in screen had already closed. Reply yes for a new link."
+        return 0
+    fi
+    keys -l "$1"; sleep 0.5; keys Enter
+    scrub "$1"
+    if wait_for 'login successful|oauth error' 30 && pane | grep -qi 'login successful'; then
+        who="$(pane | grep -oiE 'logged in as [^ ]+' | tail -1)"
+        keys Enter                           # "Press Enter to continue"
+        rm -f "$RL/stage" "$RL/since" "$RL/oauth-state" "$RL/offered"
+        sleep "$((POLL * 3))"
+        # Failed wakes scheduled nothing, so the loop may have stopped. Say what
+        # happened, and keep the backlog: the bootstrap's cursor reset would drop it.
+        keys -l "[relogin] A Claude usage limit blocked you, and the owner has just switched this session to another Claude account over chat. The yes/no and sign-in code messages in your queue were part of that switch: do not answer them. Do NOT reset the cursor. Drain the queue with signal-filter, answer whatever is still pending, then schedule your next wake as usual."
+        sleep 1; keys Enter
+        tell "✅ $AGENT is back${who:+ (${who})} and is catching up on messages."
+        log "switched account${who:+: $who}"
+    else
+        err="$(pane | grep -iE 'oauth error|error' | tail -1 | sed 's/^ *//; s/\.$//')"
+        close_dialog
+        set_stage offered
+        tell "❌ $AGENT: sign-in failed${err:+: $err}. Reply yes for a new link."
+        log "sign-in failed: ${err:-no answer from the sign-in screen}"
+    fi
+}
+
+reply() { # reply <event line>
+    local st text w
+    st="$(stage)"; [ -n "$st" ] || return 1
+    text="$(owner_text "$1")" || text=""
+    w="$(words "$text")"
+    # A "no" stays open to a later "yes", until the limit clears and the watchdog
+    # withdraws the offer.
+    if [ "$st" = offered ] || [ "$st" = declined ]; then
+        case "$w" in
+            yes|y|yeah|yep|login|switch) lock || return 0; start_login; return 0 ;;
+            no|n|nope|wait) [ "$st" = declined ] && return 1
+                set_stage declined
+                tell "OK. $AGENT will carry on when the limit resets. Reply yes before then to switch account."
+                return 0 ;;
+        esac
+        return 1
+    fi
+    if [[ "$text" =~ ([A-Za-z0-9_-]{20,})#([A-Za-z0-9_-]{20,}) ]]; then
+        if [ "${BASH_REMATCH[2]}" = "$(cat "$RL/oauth-state" 2>/dev/null)" ]; then
+            lock || { log "busy; the code will need resending"; return 0; }
+            submit_code "${BASH_REMATCH[0]}"
+        else
+            tell "⚠️ $AGENT: that code is from an older sign-in link. Use the newest link."
+        fi
+        return 0
+    fi
+    case "$w" in
+        yes|y|yeah|yep|login|switch) lock || return 0; close_dialog; start_login ;;
+        no|n|nope|wait) lock || return 0; close_dialog; rm -f "$RL/oauth-state"; set_stage declined
+            tell "OK. $AGENT will carry on when the limit resets. Reply yes before then to switch account." ;;
+        *) log "held while the sign-in screen is open: $(printf '%s' "$1" | cut -c1-100)" ;;
+    esac
+    return 0
+}
+
+tick() {
+    [ "$(stage)" = awaiting ] || return 0
+    lock || return 0
+    if ! pane | grep -qi 'paste code here'; then
+        # A human closed it, or claude restarted. The watchdog's next pass sees
+        # whether the limit is still there.
+        set_stage offered; log "sign-in screen closed elsewhere"; return 0
+    fi
+    if [ "$(($(date +%s) - $(cat "$RL/since" 2>/dev/null || echo 0)))" -ge "$TIMEOUT" ]; then
+        close_dialog
+        set_stage offered
+        tell "⌛ $AGENT: the sign-in link expired unused. Reply yes for a new one."
+        log "sign-in timed out"
+    fi
+}
+
+clear_offer() {
+    [ "$(stage)" = awaiting ] && return 0
+    rm -f "$RL/stage" "$RL/since" "$RL/offered" "$RL/oauth-state"
+    log "limit cleared; offer withdrawn"
+}
+
+case "${1:-}" in
+    offer) offer "${2:?usage: relogin.sh offer <limit text>}" ;;
+    reply) reply "${2:?usage: relogin.sh reply <event line>}" ;;
+    tick)  tick ;;
+    clear) clear_offer ;;
+    *)     echo "usage: relogin.sh {offer <text>|reply <event>|tick|clear}" >&2; exit 2 ;;
+esac
 SCRIPT
 
 # ── 8. helper bins
@@ -953,7 +1243,7 @@ case "\${1:-attach}" in
 esac
 EOF
 chmod 0755 "$BIN/$AGENT-bootstrap" "$BIN/$AGENT-attach"
-chmod 0755 "$WORKSPACE/scripts"/{claude.sh,run.sh,nudger.sh,watchdog.sh,notify.sh,typing.sh,claude-state.sh,wake.sh}
+chmod 0755 "$WORKSPACE/scripts"/{claude.sh,run.sh,nudger.sh,watchdog.sh,notify.sh,typing.sh,claude-state.sh,wake.sh,relogin.sh}
 
 # ── 9. the signal filter (provider-agnostic; works on the normalized envelope)
 say "writing scripts/signal-filter.py"

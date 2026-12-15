@@ -25,6 +25,8 @@ Every design decision here exists because its absence caused a specific, documen
   safety-net wake instead of constant polling.
 - **Named agents.** Each has its own folder, memory, login and queue, and you can run several at once.
 - **Watchdog alerts.** It repairs what it can, and tells you specifically what it can't.
+- **Account switch at a usage limit.** If Claude's usage limit stops the agent, it asks you in chat
+  whether to switch account. Reply **yes** and it sends a sign-in link, then you reply with the code.
 - **Memory across restarts.** Plain Markdown files that you can read and edit.
 
 **Contents:** [Quickstart](#quickstart) · [Commands](#commands) ·
@@ -192,6 +194,9 @@ Each agent reaches a model in one of four ways. Pick one per agent.
 Every method still needs `./semperwake login <name>` once, because only a human may accept the
 Bypass Permissions warning.
 
+Switching between methods with one command, with automatic fallback, is planned: see
+[Planned: switch models and fall back](#planned-switch-models-and-fall-back).
+
 ### Use an API key
 
 Add the key to the agent's own `.env`:
@@ -320,6 +325,103 @@ $EDITOR .env                  # set AGENT, and ANTHROPIC_API_KEY=sk-ant-...
 
 The key goes into `~/<agent>/agent.env`, which is mode 600. To change it, edit `.env`, run
 `./install.sh` again and then `semp-attach restart`.
+
+### Planned: switch models and fall back
+
+> **Not built yet.** This is the design for a coming version. Today each agent uses one of the
+> methods above, and changing it means editing `.env` and restarting.
+
+The aim is to list the models an agent may use, switch between them with one command, and fall back
+automatically when one stops working. It adds no proxy or other new process.
+
+**Profiles.** Each way of running `claude` becomes a profile: one file that names its endpoint, its
+credential and its models.
+
+| Profile | Credential | Billed to |
+|---|---|---|
+| `claude-login` | The login from `./semperwake login <name>`, or the account switch over chat | Your Claude plan |
+| `claude-token` | `CLAUDE_CODE_OAUTH_TOKEN`, which can be a second Claude account | Your Claude plan |
+| `claude-api` | `ANTHROPIC_API_KEY` | Your Anthropic API account, per token |
+| `deepseek` | `DEEPSEEK_API_KEY`, and optionally `DEEPSEEK_MODEL` | Your DeepSeek account, per token |
+
+A profile is a short shell file in `providers/`:
+
+```bash
+# providers/deepseek.sh
+LABEL="DeepSeek"
+SECRETS="DEEPSEEK_API_KEY"                       # required, and never given to another profile
+SETTINGS="DEEPSEEK_MODEL=deepseek-flash[1m]"     # optional, with its default
+DEAD='401 Authentication Fails|402 Insufficient Balance'   # unusable until a human acts
+env_for_claude() {
+    export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+    export ANTHROPIC_AUTH_TOKEN="$DEEPSEEK_API_KEY"
+    export ANTHROPIC_MODEL="$DEEPSEEK_MODEL"
+}
+```
+
+`claude.sh` starts `claude` from a clean environment: it removes every profile's credentials, then
+adds only the active profile's. A key can therefore only ever reach its own provider.
+
+**The chain.** One setting lists the profiles an agent may use, best first:
+
+```bash
+# agents/alpha/.env
+MODEL_CHAIN=claude-login,claude-api,deepseek
+```
+
+The first profile is home, and the rest are fallbacks in order. Listing a per-token profile is your
+consent to spend on it. Without `MODEL_CHAIN`, the chain is the one method the agent uses today, so
+existing agents don't change.
+
+**Switching by hand.**
+
+| To | Planned command |
+|---|---|
+| See what the agent runs on, and why | `./semperwake model <name>` |
+| Switch, and stay there | `./semperwake model <name> deepseek` |
+| Follow the chain again | `./semperwake model <name> auto` |
+| Use another Claude account | `./semperwake login <name>`, then `./semperwake model <name> claude-login` |
+
+A switch restarts `claude` with `--continue`, so the conversation carries over, and tells the agent
+to answer the messages that arrived meanwhile instead of skipping them. Claude Code's own `/model`
+still picks a model within a profile.
+
+**Falling back.** The watchdog switches to the next usable profile in the chain when:
+
+| This happens | It switches back |
+|---|---|
+| A usage limit | At the reset time Claude printed |
+| A rejected key, an empty balance or an unpaid plan | When you change that credential |
+| Requests keep failing | After 30 minutes, then 1, 2 and up to 6 hours |
+
+The unpaid plan is a real case: an agent's pane showed `Claude Code can't use your Claude
+subscription … payment is past due` while the watchdog reported `ok`. Each profile names the text its
+provider shows when only a human can fix it, so the watchdog can tell it apart.
+
+The watchdog alerts on every switch and switches at most 4 times an hour. When the whole chain is
+down, it pauses and alerts as it does today. The account switch over chat is offered only while the
+agent runs on `claude-login`, because `/login` changes only the stored login that profile uses.
+Within one profile, Claude Code's own `--fallback-model` covers short overloads without a restart.
+
+**Adding a model.** Write `providers/<name>.sh` and document its settings in `.env.example`. The
+installer, `claude.sh`, `check` and the watchdog read every profile, so nothing else changes. The
+tests check every profile for its required fields, and check that no other profile's key reaches
+`claude`. A private endpoint, such as a company gateway, goes in `agents/<name>/providers/`, which is
+never committed.
+
+**Why not a proxy?** A local proxy could switch models on every request without restarting
+`claude`. But it would be one more process to supervise and one place holding every key, which this
+project avoids. A switch costs one restart, about 30 seconds, instead.
+
+**Plan.**
+
+1. Profiles, `MODEL_CHAIN` and `semperwake model`, with no change in behaviour.
+2. Automatic fallback and return home.
+3. Switching over chat, and `--fallback-model` within a profile.
+
+Before step 2, one thing needs testing: whether a conversation started on one provider continues on
+another, since Claude's signed thinking blocks may be rejected elsewhere. If it doesn't, a switch
+starts a fresh conversation from the memory files instead.
 
 ---
 
@@ -520,6 +622,7 @@ These apply to Docker only:
 | `WATCHDOG_BOOT_SECS` | `90` | Delay before the first watchdog pass |
 | `WATCHDOG_EVERY_SECS` | `120` | Time between watchdog passes |
 | `BOOTSTRAP_DELAY_SECS` | `25` | Delay before pasting the prompt into a new session. The watchdog allows 60s, so keep it below that |
+| `RELOGIN_TIMEOUT_SECS` | `1800` | How long a usage-limit sign-in link waits for your code before the sign-in screen is closed |
 | `PROMPT_POLL_SECS` | `10` | How often to look for a filled-in prompt |
 | `AGENT_UID` | `1000` | Container user ID, for Linux hosts. Set it in the shell or the root `.env`, then rebuild |
 
@@ -541,7 +644,7 @@ Five parts, each independently replaceable. The names below are the native insta
 | **1** | `<agent>-claude.service` | Keeps a detached tmux session alive running `claude --dangerously-skip-permissions`, and **pastes the `/loop` prompt into it about 25s after launch**, so a crash or reboot resumes with no human action. |
 | **2** | `BOOTSTRAP-PROMPT.txt` | **The actual product.** Identity, event contract, safety gates, loop pacing and measurement discipline. Everything else is plumbing for this file. |
 | **3** | `<agent>-nudger.service` | Tails the queue and sends a literal `.` + Enter into the pane when an actionable line lands. **This is what makes the agent real-time instead of a poller.** |
-| **4** | `<agent>-liveness.timer` | Every 2 minutes: unit up? session alive? login valid? pane moving? loop armed? It self-heals, or alerts loudly and specifically. |
+| **4** | `<agent>-liveness.timer` | Every 2 minutes: unit up? session alive? login valid? usage limit hit? pane moving? loop armed? It self-heals, or alerts loudly and specifically. At a usage limit, `relogin.sh` offers you an account switch over chat. |
 | **5** | `<agent>-listener.service` | *Optional* chat producer. Swap freely. |
 
 ```
@@ -615,7 +718,8 @@ Start with `./semperwake check <name>`, and then `./semperwake logs <name>`.
 | `check` warns `ANTHROPIC_API_KEY does not start with sk-ant-` | Another kind of key was pasted | Copy an API key from console.anthropic.com, then restart |
 | `ALERT[login-expired]` on a DeepSeek agent | The pane shows `401 Authentication Fails` for a bad key, or `402 Insufficient Balance` | Fix `DEEPSEEK_API_KEY` or top up at platform.deepseek.com, then `./semperwake restart <name>` |
 | `ALERT[bypass-unaccepted]` | The permissions warning hasn't been accepted | Run `./semperwake attach <name>` and choose **Yes, I accept**. The watchdog re-arms it within about 2 minutes |
-| `ALERT[usage-limit]` | Claude's usage limit is reached | Nothing. Senders get an automatic reply, messages wait in the queue, and the agent resumes after the reset time in the alert |
+| `ALERT[usage-limit]` | Claude's usage limit is reached | Nothing. Senders get an automatic reply, messages wait in the queue, and the agent resumes after the reset time in the alert. To resume sooner, see the next row |
+| `want to switch to another Claude account?` in chat, after `ALERT[usage-limit]` | The agent offers to switch account | Reply **yes**, open the link, sign in with another account, and reply with the code the page shows. Reply **no** to wait for the reset. A later **yes** still works until then |
 | `ALERT[limit-menu]` | Claude's limit menu didn't close after the reset | Run `./semperwake attach <name>` and choose **Stop and wait for limit to reset** |
 | `ALERT[api-errors]` | Requests keep failing after Claude's own retries | Usually an outage that passes. The watchdog keeps retrying, with longer waits each time. Check status.anthropic.com |
 | `ALERT[context-full]` | The conversation outgrew the context, and `/compact` didn't help | The agent was restarted. Its memory files carry over, but messages that arrived during the restart are skipped |
@@ -727,6 +831,7 @@ scripts/notify.sh             provider-agnostic "send a message"
 scripts/typing.sh             Discord "typing…" until the agent replies
 scripts/claude-state.sh       can claude think? ok, usage limit, API error or full context
 scripts/wake.sh               the "." wake, safe to send into claude's usage-limit menu
+scripts/relogin.sh            account switch over chat at a usage limit
 scripts/signal-filter.py      firehose → tagged signal
 scripts/<provider>-listener.mjs   installed only for Slack or Discord
 ```

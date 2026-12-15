@@ -178,13 +178,13 @@ Runs every 2 minutes. Checks are ordered by *how silently* each failure kills th
 | Unit inactive | nothing running | `systemctl start` |
 | tmux session missing while unit active | runner alive, session gone | restart (cooldown-guarded) |
 | Login/credential error, or the API key question, in pane | agent can't think | **alert a human — do not restart** |
-| Usage limit in pane | agent can't think until the reset | alert once, pause, wake after the reset |
+| Usage limit from the newest turn | agent can't think until the reset, pane still moving | alert once, **offer the owner an account switch**, pause, wake after the reset |
 | API error after `claude`'s own retries | turn ended, loop not rescheduled | wake with backoff; alert after `API_ERROR_ALERT_AFTER` |
 | Context full | every request fails | `/compact`, then a guarded restart |
 | Pane byte-identical too long | loop frozen | re-paste prompt, else restart |
 | Pane has no loop markers | bare `claude`, no prompt | re-paste prompt |
 
-**The fourth check is why the watchdog reads the pane at all.** A frozen loop has a live process, a
+**The frozen-pane check is why the watchdog reads the pane at all.** A frozen loop has a live process, a
 live session, and an active unit. The only external evidence is that the pane stops changing:
 
 ```bash
@@ -207,6 +207,27 @@ menu picks whatever option is highlighted. It leaves events in the queue and sen
 sender one message saying why. The watchdog wakes the agent a minute after the reset time `claude`
 printed, using `scripts/wake.sh`, which closes the menu with Escape first and won't press Enter if it
 stays open. After repeated API errors, new senders hear that their reply may be late.
+A limit message counts only until `claude` answers again (`● `) or a `/login` succeeds, because
+it stays on screen after either.
+
+**Why offer an account switch at a usage limit?** Another Claude account ends the pause at once, and
+`claude` can't help switch it, because every turn fails. So `relogin.sh`, plain shell, does it over
+chat:
+
+1. The watchdog sees the limit through `claude-state.sh`, alerts, and pauses the agent. Then
+   `relogin.sh offer` asks the owner, once per limit, whether to switch account.
+2. The owner replies **yes**. The nudger passes that to `relogin.sh reply` before its usage-limit
+   hold sees it. `relogin.sh` closes `claude`'s limit menu if one is open, types `/login`, picks the
+   subscription method, reads the sign-in link off the screen and sends it.
+3. The owner signs in and replies with the code. `relogin.sh` types it in, confirms
+   `Login successful`, overwrites the code in the queue, and tells `claude` to answer its backlog
+   without resetting the cursor. `Login successful` on screen ends the pause.
+
+While the sign-in screen is open, the nudger types nothing, because its `.` would be submitted as
+the code. The watchdog skips its own checks, which would call the screen an expired login. An
+unanswered screen closes after `RELOGIN_TIMEOUT_SECS`, so the agent still resumes at the reset by
+itself. Only the owner's DM, or `ALERT_CHANNEL`, can answer, and a code must match the link it came
+from. Without a chat provider, the offer goes to `notify.log` with instructions for a human.
 
 **Why does the installer approve the API key?** `claude` asks before using an `ANTHROPIC_API_KEY`
 from its environment, and the question defaults to `No`. Putting the key in `.env` is the owner's

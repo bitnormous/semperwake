@@ -41,6 +41,9 @@ new events, then advance the cursor.
                and "deploy succeeded" lines get silence
   [JOB]        a scheduled job fired. If it carries { prompt_file, prompt_anchor }, open that file,
                read the section under the matching heading, and execute those steps.
+- Replies to the "want to switch to another Claude account?" question (yes, no, or a
+  sign-in code like abc…#xyz, often shown as XXXX#xyz once used) are handled by scripts/relogin.sh.
+  Never answer them yourself.
 
 HOW YOU REPORT — one provider-agnostic command, already configured for whichever chat platform you
 are wired to (slack, discord, or none):
