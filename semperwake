@@ -27,6 +27,12 @@ usage: ./semperwake <command> [agent]
   attach <name>      watch it think (detach: Ctrl-B then d)
   logs <name>        follow its logs and watchdog alerts
   job <name> <job>   run a section of its JOBS.md now
+  model <name>       show which model it runs on and why, and offer to switch
+  model <name> <profile|auto>
+                     switch to a model profile and stay there, or follow its chain
+  model <name> setup choose its models and enter their keys, step by step
+  model <name> chain <profile,...>
+                     set its chain of models, best first
   list               show every agent
 EOF
 }
@@ -56,6 +62,34 @@ cfg() { # cfg <name> <key> — same precedence as compose: the agent's .env, the
   done
 }
 
+set_env() { # set_env <file> <key> <value> — replace the key's line, or add one
+  (
+    umask 077
+    { [ ! -f "$1" ] || grep -v "^$2=" "$1" || true; printf '%s=%s\n' "$2" "$3"; } > "$1.tmp"
+    mv "$1.tmp" "$1"
+  )
+}
+
+# Model profiles live in providers/, and an agent's own in agents/<name>/providers/,
+# which replace a shipped one of the same name. See providers/README.md.
+profile_file() { # profile_file <agent> <profile>
+  local f
+  valid_name "$2" || return 1
+  for f in "$AGENTS/$1/providers/$2.sh" "$ROOT/providers/$2.sh"; do
+    [ -f "$f" ] && { printf '%s' "$f"; return 0; }
+  done
+  return 1
+}
+profile_names() { # profile_names <agent>
+  local f
+  for f in "$ROOT"/providers/*.sh "$AGENTS/$1"/providers/*.sh; do
+    [ -f "$f" ] && basename "$f" .sh
+  done | sort -u
+}
+profile_field() { # profile_field <file> <LABEL|BILLED|SECRETS|SETTINGS>
+  ( LABEL=""; BILLED=""; ENDPOINT=""; SECRETS=""; SETTINGS=""; . "$1" >/dev/null 2>&1; printf '%s' "${!2}" )
+}
+
 write_env() { # write_env <file> <provider> — only the settings this provider needs
   (
     umask 077
@@ -77,6 +111,9 @@ write_env() { # write_env <file> <provider> — only the settings this provider 
       echo "#ANTHROPIC_API_KEY=sk-ant-..."
       echo "# Or run on DeepSeek instead of Claude:"
       echo "#DEEPSEEK_API_KEY=sk-..."
+      echo "# Or use several, best first, switching when one fails. ./semperwake model <name> setup"
+      echo "# writes this and the keys for you:"
+      echo "#MODEL_CHAIN=claude-login,claude-api,deepseek"
     } > "$1"
   )
 }
@@ -148,7 +185,7 @@ need_value() { # need_value <name> <key> [required prefix]
 }
 
 cmd_check() {
-  local name="$1" dir="$AGENTS/$1" prompt provider key dskey rc=0 lines
+  local name="$1" dir="$AGENTS/$1" prompt provider key dskey chain p f v missing rc=0 lines
   prompt="$dir/BOOTSTRAP-PROMPT.txt"
   PROBLEMS=0
   say "checking $name"
@@ -182,19 +219,34 @@ cmd_check() {
   # A key that is set but wrong only shows up once the agent tries to think.
   key="$(cfg "$name" ANTHROPIC_API_KEY)"
   dskey="$(cfg "$name" DEEPSEEK_API_KEY)"
+  chain="$(cfg "$name" MODEL_CHAIN | tr -d '[:space:]')"
   if [ -n "$dskey" ]; then
     case "$dskey" in
       sk-ant-*) warn "DEEPSEEK_API_KEY looks like an Anthropic key: copy one from platform.deepseek.com" ;;
-      sk-*)     pass "DEEPSEEK_API_KEY is set: the agent runs on DeepSeek" ;;
+      sk-*)     if [ -n "$chain" ]; then pass "DEEPSEEK_API_KEY is set"
+                else pass "DEEPSEEK_API_KEY is set: the agent runs on DeepSeek"; fi ;;
       *)        warn "DEEPSEEK_API_KEY does not start with sk-: check it is a DeepSeek API key" ;;
     esac
-    [ -z "$key$(cfg "$name" CLAUDE_CODE_OAUTH_TOKEN)" ] \
+    # With a chain, both keys are in use, one at a time.
+    [ -n "$chain" ] || [ -z "$key$(cfg "$name" CLAUDE_CODE_OAUTH_TOKEN)" ] \
       || warn "an Anthropic credential is set too, and is ignored while DEEPSEEK_API_KEY is set"
-  elif [ -n "$key" ]; then
+  fi
+  if [ -n "$key" ] && { [ -n "$chain" ] || [ -z "$dskey" ]; }; then
     [ "${key#sk-ant-}" != "$key" ] \
       && pass "ANTHROPIC_API_KEY is set" \
       || warn "ANTHROPIC_API_KEY does not start with sk-ant-: check it is an Anthropic API key"
   fi
+  for p in $(printf '%s' "$chain" | tr ',' ' '); do
+    if ! f="$(profile_file "$name" "$p")"; then
+      fail "MODEL_CHAIN names '$p', but there is no providers/$p.sh"; continue
+    fi
+    missing=""
+    for v in $(profile_field "$f" SECRETS); do
+      [ -n "$(cfg "$name" "$v")" ] || missing="$missing $v"
+    done
+    if [ -z "$missing" ]; then pass "model $p is set up"
+    else warn "model $p needs$missing: the chain skips it until that is set"; fi
+  done
 
   if ! docker info >/dev/null 2>&1; then
     fail "Docker is not running"
@@ -235,6 +287,227 @@ cmd_job() {
   say "queued $job for $name"
 }
 
+agent_running() { [ -n "$(compose "$1" ps -q --status running agent 2>/dev/null)" ]; }
+
+in_agent() { # in_agent <name> <model.sh args...> — run model.sh where the agent runs
+  local name="$1"; shift
+  # Neither exec nor run goes through the entrypoint, which is what sets AGENT_ENV.
+  if agent_running "$name"; then
+    compose "$name" exec -T agent sh -c \
+      'AGENT_ENV="$WORKSPACE/agent.env" "$WORKSPACE/scripts/model.sh" "$@"' sh "$@"
+  else
+    # Stopped: install first, as a start would, so model.sh and the profiles are
+    # current. A choice made now is kept, and used when the agent starts.
+    compose "$name" run --rm -T agent sh -c \
+      'bash /opt/semperwake/install.sh >/dev/null && AGENT_ENV="$WORKSPACE/agent.env" "$WORKSPACE/scripts/model.sh" "$@"' sh "$@"
+  fi
+}
+
+# A new key reaches the container only when it is recreated, as `restart` does.
+offer_restart() { # offer_restart <name>
+  local answer=""
+  if ! agent_running "$1"; then
+    echo "It takes effect when $1 starts: ./semperwake up $1"; return 0
+  fi
+  printf 'Restart %s now to use it? Its live conversation is lost; memory files carry over. [y/N] ' "$1"
+  read -r answer || answer=""
+  case "$answer" in
+    y|Y|yes|Yes) compose "$1" up -d --force-recreate ;;
+    *) echo "Run ./semperwake restart $1 when you are ready." ;;
+  esac
+}
+
+check_chain() { # check_chain <name> <chain> — every profile in it must exist
+  local p
+  [ -n "$2" ] || die "the chain is empty"
+  for p in $(printf '%s' "$2" | tr ',' ' '); do
+    profile_file "$1" "$p" >/dev/null \
+      || die "there is no profile named '$p'. Profiles: $(profile_names "$1" | paste -sd ' ' -)"
+  done
+}
+
+cmd_chain() { # cmd_chain <name> <profile,...>
+  local name="$1" chain p f v missing=""
+  chain="$(printf '%s' "${2:-}" | tr -d '[:space:]')"
+  check_chain "$name" "$chain"
+  set_env "$AGENTS/$name/.env" MODEL_CHAIN "$chain"
+  say "MODEL_CHAIN=$chain saved in agents/$name/.env"
+  for p in $(printf '%s' "$chain" | tr ',' ' '); do
+    f="$(profile_file "$name" "$p")"
+    for v in $(profile_field "$f" SECRETS); do
+      [ -n "$(cfg "$name" "$v")" ] || missing="$missing $v"
+    done
+  done
+  [ -z "$missing" ] || echo "Not set yet:$missing. Run ./semperwake model $name setup to enter them."
+  offer_restart "$name"
+}
+
+# choose <question> <Enter allowed: 0|1> <option>... — a numbered menu. Sets CHOICE to
+# the option's number, or 0 for Enter where that is allowed.
+CHOICE=0
+choose() {
+  local question="$1" empty="$2" i=1 option answer; shift 2
+  echo "$question"
+  for option in "$@"; do printf '  %d) %s\n' "$i" "$option"; i=$((i + 1)); done
+  while :; do
+    printf '> '
+    if ! read -r answer; then
+      # No more input: stop rather than ask forever.
+      [ "$empty" = 1 ] && { echo; CHOICE=0; return 0; }
+      echo; die "no answer, so nothing more was changed"
+    fi
+    answer="$(printf '%s' "$answer" | tr -d '[:space:]')"
+    if [ -z "$answer" ] && [ "$empty" = 1 ]; then CHOICE=0; return 0; fi
+    case "$answer" in
+      ''|*[!0-9]*) ;;
+      *) if [ "$answer" -ge 1 ] && [ "$answer" -lt "$i" ]; then CHOICE="$answer"; return 0; fi ;;
+    esac
+    echo "Type a number from 1 to $((i - 1))."
+  done
+}
+
+# One line per profile: name, provider, method, label, about, billed, tab-separated.
+profile_rows() { # profile_rows <agent>
+  local p f
+  for p in $(profile_names "$1"); do
+    f="$(profile_file "$1" "$p")"
+    ( LABEL=""; PROVIDER=""; METHOD=""; ABOUT=""; BILLED=""; ENDPOINT=""; SECRETS=""; SETTINGS=""
+      . "$f" >/dev/null 2>&1
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "${PROVIDER:-$LABEL}" "${METHOD:-$LABEL}" "$LABEL" "$ABOUT" "$BILLED" )
+  done
+}
+
+# Asks for a profile's keys and settings. A key is read hidden, and only its name is
+# ever shown.
+ask_credentials() { # ask_credentials <agent> <profile>
+  local name="$1" p="$2" env="$AGENTS/$1/.env" f v s current value
+  f="$(profile_file "$name" "$p")"
+  for v in $(profile_field "$f" SECRETS); do
+    if [ -n "$(cfg "$name" "$v")" ]; then
+      printf '%s is set. Paste a new one to replace it, or press Enter to keep it: ' "$v"
+    else
+      printf 'Paste %s, or press Enter to skip: ' "$v"
+    fi
+    read -rs value || value=""; echo
+    # Whitespace dropped, as the installer does. agent.env is sourced unquoted, so a
+    # value can't hold quotes, a backslash, $ or a backtick either.
+    value="$(printf '%s' "$value" | tr -d '[:space:]')"
+    case "$value" in
+      "") [ -n "$(cfg "$name" "$v")" ] || echo "  skipped: the chain passes over $p until $v is set" ;;
+      *[\'\"\\\$\`]*) die "$v has characters .env can't hold, so it was not saved" ;;
+      *)  set_env "$env" "$v" "$value"; echo "  $v saved" ;;
+    esac
+  done
+  for s in $(profile_field "$f" SETTINGS); do
+    v="${s%%=*}"; current="$(cfg "$name" "$v")"
+    printf '%s [%s]: ' "$v" "${current:-${s#*=}}"
+    read -r value || value=""
+    value="$(printf '%s' "$value" | tr -d '[:space:]')"
+    case "$value" in
+      "") ;;
+      *[\'\"\\\$\`]*) die "$v has characters .env can't hold, so it was not saved" ;;
+      *)  set_env "$env" "$v" "$value"; echo "  $v saved" ;;
+    esac
+  done
+}
+
+# Builds MODEL_CHAIN one model at a time: the provider, then how it is paid for when
+# the provider offers more than one way (an Anthropic API key or a Claude
+# subscription), then which one, then its keys.
+cmd_setup() {
+  local name="$1" rows left chain="" provider method p x n values shown
+  rows="$(profile_rows "$name")"
+  echo "Choose the models $name may use, best first. The first is home, and the others"
+  echo "take over in order when the ones before them can't be used. Choosing one that is"
+  echo "billed per token is your consent to spend on it."
+  while :; do
+    left="$(printf '%s\n' "$rows" | awk -F'\t' -v c=",$chain," 'NF && index(c, "," $1 ",") == 0')"
+    [ -n "$left" ] || break
+    echo
+
+    values=(); while IFS= read -r x; do values+=("$x"); done <<EOF
+$(printf '%s\n' "$left" | cut -f2 | awk '!seen[$0]++')
+EOF
+    if [ -z "$chain" ]; then
+      choose "Which provider should $name use first?" 0 "${values[@]}"
+    else
+      choose "Add a fallback for when the models above can't be used? Pick a provider, or press Enter to finish." 1 "${values[@]}"
+      [ "$CHOICE" != 0 ] || break
+    fi
+    provider="${values[$((CHOICE - 1))]}"
+    left="$(printf '%s\n' "$left" | awk -F'\t' -v v="$provider" '$2 == v')"
+
+    # awk splits the rows, because read with a tab IFS merges empty fields.
+    values=(); shown=()
+    while IFS= read -r x; do values+=("$x"); done <<EOF
+$(printf '%s\n' "$left" | awk -F'\t' '!seen[$3]++ { print $3 }')
+EOF
+    while IFS= read -r x; do shown+=("$x"); done <<EOF
+$(printf '%s\n' "$left" | awk -F'\t' '!seen[$3]++ { print $3 ($6 == "" ? "" : ", billed to " $6) }')
+EOF
+    if [ "${#values[@]}" -gt 1 ]; then
+      choose "How should $name use $provider?" 0 "${shown[@]}"
+      method="${values[$((CHOICE - 1))]}"
+    else
+      method="${values[0]}"
+    fi
+    left="$(printf '%s\n' "$left" | awk -F'\t' -v v="$method" '$3 == v')"
+
+    n="$(printf '%s\n' "$left" | wc -l | tr -d ' ')"
+    if [ "$n" -gt 1 ]; then
+      values=(); shown=()
+      while IFS= read -r x; do values+=("$x"); done <<EOF
+$(printf '%s\n' "$left" | cut -f1)
+EOF
+      while IFS= read -r x; do shown+=("$x"); done <<EOF
+$(printf '%s\n' "$left" | awk -F'\t' '{ print $4 ($5 == "" ? "" : ": " $5) }')
+EOF
+      choose "Which $method?" 0 "${shown[@]}"
+      p="${values[$((CHOICE - 1))]}"
+    else
+      p="$(printf '%s\n' "$left" | cut -f1)"
+    fi
+    echo "$p: $(printf '%s\n' "$rows" | awk -F'\t' -v p="$p" '$1 == p { print $4 ($6 == "" ? "" : ", billed to " $6) }')"
+    ask_credentials "$name" "$p"
+    chain="${chain:+$chain,}$p"
+  done
+
+  [ -n "$chain" ] || die "no model chosen, so nothing changed"
+  set_env "$AGENTS/$name/.env" MODEL_CHAIN "$chain"
+  echo
+  say "MODEL_CHAIN=$chain saved in agents/$name/.env"
+  case ",$chain," in
+    *,claude-login,*) echo "claude-login uses the sign-in from ./semperwake login $name. Run that once if $name has never signed in." ;;
+  esac
+  offer_restart "$name"
+}
+
+cmd_model() { # cmd_model <name> [profile|auto|setup|chain <list>]
+  local name="$1" arg="${2:-show}"
+  case "$arg" in
+    setup) cmd_setup "$name"; return ;;
+    chain) cmd_chain "$name" "${3:-}"; return ;;
+  esac
+  valid_name "$arg" || die "usage: ./semperwake model <agent> [profile|auto|setup|chain <list>]"
+  in_agent "$name" "$arg" || return 1
+  # In a terminal, offer the switch there and then.
+  if [ "$arg" = show ] && [ -t 0 ] && [ -t 1 ]; then
+    local values shown x
+    values=(); shown=()
+    while IFS= read -r x; do values+=("$x"); done <<EOF
+$(profile_rows "$name" | cut -f1)
+EOF
+    while IFS= read -r x; do shown+=("$x"); done <<EOF
+$(profile_rows "$name" | awk -F'\t' '{ print $1 ": " $4 }')
+EOF
+    values+=(auto); shown+=("auto: follow its chain, switching when one fails")
+    echo
+    choose "Switch $name to another model? Pick one, or press Enter to keep it." 1 "${shown[@]}"
+    [ "$CHOICE" != 0 ] || return 0
+    in_agent "$name" "${values[$((CHOICE - 1))]}"
+  fi
+}
+
 cmd_list() {
   local dir name state found=0
   printf '%-20s %-10s %s\n' AGENT PROVIDER STATE
@@ -256,7 +529,7 @@ case "$command" in
   new)     cmd_new "$@" ;;
   list)    cmd_list ;;
   help|-h|--help) usage ;;
-  check|login|up|down|restart|status|attach|logs|job)
+  check|login|up|down|restart|status|attach|logs|job|model)
     need_agent "${1:-}"
     name="$1"; shift
     case "$command" in
@@ -270,6 +543,7 @@ case "$command" in
       attach)  compose "$name" exec agent "$name-attach" ;;
       logs)    compose "$name" logs -f ;;
       job)     cmd_job "$name" "$@" ;;
+      model)   cmd_model "$name" "$@" ;;
     esac
     ;;
   *) usage >&2; exit 1 ;;

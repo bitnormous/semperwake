@@ -43,6 +43,7 @@ The first image build takes several minutes. `docker build` needs no buildx.
 | `docker/entrypoint.sh` | Container's stand-in for systemd: one restart loop per process |
 | `compose.yaml`, `Dockerfile` | Docker install. One Compose project per agent: `semperwake-<agent>` |
 | `prompts/BOOTSTRAP-PROMPT.txt` | Agent behaviour template. The docs call this the actual product |
+| `providers/` | Model profiles, one bash file per way of running `claude`. The installer copies them; see `providers/README.md` |
 | `agents/example/` | Profile copied by `semperwake new` |
 | `agents/README.md` | Developer guide to building an agent |
 | `test/run-tests.sh` | Hermetic suite, one numbered section per area |
@@ -50,7 +51,7 @@ The first image build takes several minutes. `docker build` needs no buildx.
 
 ### Generated files: edit the source
 
-`claude.sh`, `run.sh`, `nudger.sh`, `watchdog.sh`, `notify.sh`, `typing.sh`, `claude-state.sh`, `wake.sh`, `relogin.sh`, `signal-filter.py`, the listeners and the
+`claude.sh`, `run.sh`, `nudger.sh`, `watchdog.sh`, `notify.sh`, `typing.sh`, `claude-state.sh`, `wake.sh`, `relogin.sh`, `model.sh`, `signal-filter.py`, the listeners and the
 `<agent>-attach` and `<agent>-bootstrap` helpers **do not exist in this repo as files**. They are
 heredocs in `install.sh`, written to `<workspace>/scripts/` and `~/.local/bin/` at install time.
 
@@ -63,6 +64,11 @@ Check the heredoc's quoting before editing:
 Every generated script sources `agent.env`. To add a setting, add it to the config block and the
 `agent.env` heredoc in `install.sh`, and document it in `.env.example`. Section 1 of the tests checks
 the main settings. `agent.env` is sourced unquoted, so its values can't contain spaces.
+
+A model's credentials and settings are the exception: they come from its profile's `SECRETS` and
+`SETTINGS`, and the installer writes them into `agent.env` itself. To add a model, add
+`providers/<name>.sh` and document its variables in `.env.example`; nothing else changes. Profiles
+are sourced by `semperwake check` and `setup` on the host too, so they must parse in bash 3.2.
 
 ### How a start works in Docker
 
@@ -91,8 +97,12 @@ Nothing enforces these except tests and care, so change every location together:
 | Template substitutions | `install.sh` step 2 and `cmd_new` in `semperwake` |
 | Docker queue and state paths | `compose.yaml` and `cmd_new` in `semperwake` |
 | Watchdog cadence (90s, 120s) | `entrypoint.sh` defaults and the systemd timer in `install.sh` |
-| Model credentials passed to `claude` (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`) | config block and `agent.env` heredoc in `install.sh`, both branches in `claude.sh`, `cmd_check` in `semperwake`, `.env.example` |
+| A model's credentials and settings | `SECRETS` and `SETTINGS` in its `providers/<name>.sh`, and `.env.example`. The default chain without `MODEL_CHAIN` (`chain` in `model.sh`), the key-format checks in `cmd_check` and the login check in `cmd_check` name the shipped ones |
+| Profile fields (`LABEL`, `PROVIDER`, `METHOD`, `ABOUT`, `BILLED`, `ENDPOINT`, `SECRETS`, `SETTINGS`, `DEAD`, `RELOGIN`) | `providers/README.md`, the profile check in `install.sh`, `field` in `model.sh`, `profile_field` and `profile_rows` in `semperwake` |
+| Names a profile can't take (`show`, `auto`, `setup`, `chain`, `pick`, `file`, `secrets`, `active`, `dead`, `relogin`, `fail`, `home`, `help`) | the profile check in `install.sh`, the dispatch in `model.sh`, `cmd_model` in `semperwake` |
+| The model-switch note's file (`STATE_DIR/model/switch`): line 1 `continue` or `fresh`, then the note | `switch_to` in `model.sh`, `claude.sh` and `run.sh`, all in `install.sh` |
 | Which messages expect a reply (`[OWNER-DM]`, `[OWNER-CHAN]`, `[MENTION]`) | `signal-filter.py` and `reply_channel` in `nudger.sh`, both in `install.sh` |
+| A switch kills the tmux session, and check 2 waits 120s after one before restarting | `switch_to` in `model.sh` and check 2 in `watchdog.sh` |
 | Claude Code's usage-limit menu text (`stop and wait for limit to reset`) | `LIMIT` in `claude-state.sh`, `MENU` in `wake.sh` and `menu_open` in `relogin.sh`, all in `install.sh` |
 
 ## Code style

@@ -37,7 +37,11 @@ cat > "$STUB/tmux" <<'EOF'
 case "$1" in
   has-session)   [ -z "${FAKE_NO_SESSION:-}" ] ;;
   kill-session)  echo "kill-session" >> "${TMUX_LOG:-/dev/null}" ;;
-  display-message) echo "${FAKE_SESSION_CREATED:-}" ;;
+  # A session id from FAKE_SESSION_ID_FILE, so a test can end the session mid-run.
+  display-message) case "$*" in
+                     *session_id*) if [ -n "${FAKE_SESSION_ID_FILE:-}" ]; then cat "$FAKE_SESSION_ID_FILE"; else echo '$1'; fi ;;
+                     *) echo "${FAKE_SESSION_CREATED:-}" ;;
+                   esac ;;
   # FAKE_SCREENS is a directory of numbered screens: each Enter moves on to the
   # next one that exists, so a test can walk through a sequence like /login.
   capture-pane)  if [ -n "${FAKE_SCREENS:-}" ]; then cat "$FAKE_SCREENS/$(cat "$FAKE_SCREENS/at" 2>/dev/null || echo 1)"
@@ -48,6 +52,7 @@ case "$1" in
                    [ -f "$FAKE_SCREENS/$n" ] && echo "$n" > "$FAKE_SCREENS/at"
                  fi; exit 0 ;;
   list-clients)  [ -n "${FAKE_ATTACHED:-}" ] && echo client ; exit 0 ;;
+  load-buffer)   cat "${!#}" >> "${PASTE_LOG:-/dev/null}" ;;
   *)             exit 0 ;;
 esac
 EOF
@@ -105,10 +110,24 @@ for v in AGENT CHAT_PROVIDER OWNER_ID SELF_BOT_ID OWNER_CHANNELS INCIDENT_CHANNE
          IDLE_STALL_SECS NUDGE_COOLDOWN_SECONDS TYPING_MAX_SECS \
          USAGE_LIMIT_RETRY_SECS API_ERROR_WAKE_SECS API_ERROR_ALERT_AFTER \
          SLACK_APP_TOKEN SLACK_BOT_TOKEN DISCORD_BOT_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN \
-         DEEPSEEK_API_KEY DEEPSEEK_MODEL; do
+         DEEPSEEK_API_KEY DEEPSEEK_MODEL MODEL_CHAIN; do
   grep -qE "^#?$v=" "$REPO/.env.example" || bad "$v documented in .env.example"
 done
 ok "all config vars documented in .env.example"
+# Every model profile has what claude.sh and model.sh rely on, documents what it
+# reads, and parses in the bash 3.2 that `semperwake check` sources it with.
+for f in "$REPO"/providers/*.sh; do
+  p="$(basename "$f" .sh)"
+  R="$(bash -c 'LABEL= ENDPOINT= SECRETS= SETTINGS=; source "$1" && [ -n "$LABEL" ] && [ -n "$ENDPOINT" ] \
+        && declare -F env_for_claude >/dev/null && echo "$SECRETS $SETTINGS"' _ "$f")" \
+    && ok "profile $p has LABEL, ENDPOINT and env_for_claude" || bad "profile $p has LABEL, ENDPOINT and env_for_claude"
+  for v in $R; do
+    grep -qE "^#?${v%%=*}=" "$REPO/.env.example" || bad "${v%%=*} ($p) documented in .env.example"
+  done
+  grep -qE 'mapfile|readarray|declare -A|,,\}|\^\^\}' "$f" && bad "profile $p avoids bash 4 syntax" || ok "profile $p avoids bash 4 syntax"
+done
+grep -q '^COPY providers/ ' "$REPO/Dockerfile" && grep -qx '!providers/' "$REPO/.dockerignore" \
+  && ok "the profiles are copied into the image" || bad "the profiles are copied into the image"
 
 # ═════════════════════════ 2. tier 1 ═════════════════════════
 section "2. Tier 1 install (CHAT_PROVIDER=none)"
@@ -211,11 +230,14 @@ sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|; s|^SLACK_BOT_TOKEN=.*|SL
   "$HK/keyed/agent.env" > "$SANDBOX/keyed.env"
 R="$(env -i PATH=/usr/bin:/bin bash "$HK/keyed/scripts/claude.sh" "$SANDBOX/keyed.env" 2>&1)"
 assert_contains "launcher exports the API key"     "$R" "ANTHROPIC_API_KEY=$KEY"
-assert_contains "launcher exports the OAuth token" "$R" "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake"
+# claude prefers an API key to a subscription token, so without MODEL_CHAIN the key's
+# profile is the one used, and only its own credential goes with it.
+assert_lacks "with both, the token stays with its own profile" "$R" "CLAUDE_CODE_OAUTH_TOKEN"
 assert_lacks "launcher keeps bot tokens from claude" "$R" "xoxb-fake"
 assert_contains "launcher starts claude in the workspace" "$R" "PWD=$HK/keyed"
-R="$(env -i PATH=/usr/bin:/bin bash "$H3/envagent/scripts/claude.sh" \
-       <(sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$H3/envagent/agent.env") 2>&1)"
+# Files, not <(...): model.sh reads agent.env again after claude.sh, and a pipe reads once.
+sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$H3/envagent/agent.env" > "$SANDBOX/envagent.env"
+R="$(env -i PATH=/usr/bin:/bin bash "$H3/envagent/scripts/claude.sh" "$SANDBOX/envagent.env" 2>&1)"
 assert_lacks "no key, no empty key exported" "$R" "ANTHROPIC_API_KEY"
 assert_lacks "no DeepSeek key, Anthropic's endpoint" "$R" "ANTHROPIC_BASE_URL"
 
@@ -239,10 +261,118 @@ assert_contains "DeepSeek: background model" "$R" "ANTHROPIC_DEFAULT_HAIKU_MODEL
 assert_contains "DeepSeek: subagent model" "$R" "CLAUDE_CODE_SUBAGENT_MODEL=deepseek-flash"
 assert_lacks "DeepSeek: Anthropic key withheld" "$R" "ANTHROPIC_API_KEY"
 assert_lacks "DeepSeek: OAuth token withheld"   "$R" "CLAUDE_CODE_OAUTH_TOKEN"
-R="$(env -i PATH=/usr/bin:/bin bash "$HK/deep/scripts/claude.sh" \
-       <(sed 's/^DEEPSEEK_MODEL=.*/DEEPSEEK_MODEL=deepseek-v4-pro/' "$SANDBOX/deep.env") 2>&1)"
+sed 's/^DEEPSEEK_MODEL=.*/DEEPSEEK_MODEL=deepseek-v4-pro/' "$SANDBOX/deep.env" > "$SANDBOX/deep-pro.env"
+R="$(env -i PATH=/usr/bin:/bin bash "$HK/deep/scripts/claude.sh" "$SANDBOX/deep-pro.env" 2>&1)"
 assert_contains "DEEPSEEK_MODEL picks the main model" "$R" "ANTHROPIC_MODEL=deepseek-v4-pro"
 assert_contains "DEEPSEEK_MODEL keeps a fast background model" "$R" "ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash"
+
+# ── Model profiles and MODEL_CHAIN ──
+HM="$SANDBOX/hm"; mkdir -p "$HM"
+AKEY=sk-ant-api03-multi0000000000000000000000; OKEY=sk-ant-oat01-multi0000; DKEY=sk-deepmulti0000
+OUT="$(run_install "$HM" multi MODEL_CHAIN=" claude-login, claude-api,deepseek " \
+        ANTHROPIC_API_KEY="$AKEY" CLAUDE_CODE_OAUTH_TOKEN="$OKEY" DEEPSEEK_API_KEY="$DKEY")"
+assert_contains "install with a chain completes" "$OUT" "Done."
+assert_contains "install names the chain and its home" "$OUT" "models: claude-login, claude-api, deepseek (the first is home)"
+assert_lacks "a chain is not the DeepSeek-only setup" "$OUT" "is not used"
+assert_contains "MODEL_CHAIN reaches agent.env without spaces" "$(cat "$HM/multi/agent.env")" "MODEL_CHAIN=claude-login,claude-api,deepseek"
+assert_file "profiles are installed beside the scripts" "$HM/multi/scripts/providers/deepseek.sh"
+bash -n "$HM/multi/scripts/model.sh" && ok "generated model.sh parses" || bad "generated model.sh parses"
+OUT="$(run_install "$SANDBOX/hm2" typo MODEL_CHAIN=claude-login,claud-api 2>&1 || true)"
+assert_contains "an unknown profile in MODEL_CHAIN is refused" "$OUT" "MODEL_CHAIN names 'claud-api'"
+
+# In Docker every key in .env is in claude's environment already. Each profile must
+# withhold the others' secrets and stray endpoint settings, and add back only its own.
+# Every shipped profile is checked, so a new one is covered without a new test.
+MS="$SANDBOX/state-multi"; MM="$MS/model"
+ALLSECRETS=""
+for f in "$REPO"/providers/*.sh; do ALLSECRETS="$ALLSECRETS $(bash -c 'SECRETS=; source "$1"; echo "$SECRETS"' _ "$f")"; done
+SECRET_ENV=(); for v in $ALLSECRETS; do SECRET_ENV+=("$v=secret-$v-value"); done
+run_install "$HM" every "${SECRET_ENV[@]}" >/dev/null
+sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$HM/every/agent.env" > "$SANDBOX/every.env"
+for f in "$REPO"/providers/*.sh; do
+  p="$(basename "$f" .sh)"; own=" $(bash -c 'SECRETS=; source "$1"; echo "$SECRETS"' _ "$f") "
+  mkdir -p "$SANDBOX/state-every/model"; echo "$p" > "$SANDBOX/state-every/model/pin"
+  R="$(env -i HOME="$HM" PATH=/usr/bin:/bin "${SECRET_ENV[@]}" ANTHROPIC_AUTH_TOKEN=stray-token \
+         ANTHROPIC_BASE_URL=https://stray.invalid bash "$HM/every/scripts/claude.sh" "$SANDBOX/every.env" 2>&1)"
+  assert_eq "claude.sh starts $p when it is chosen" "$(cat "$SANDBOX/state-every/model/active" 2>/dev/null)" "$p"
+  assert_lacks "$p: no stray endpoint or token reaches claude" "$R" "stray"
+  for v in $ALLSECRETS; do
+    case "$own" in *" $v "*) continue ;; esac
+    assert_lacks "$p: another profile's $v never reaches claude" "$R" "secret-$v-value"
+  done
+done
+
+# The same, with real-looking keys, for what each shipped profile must send.
+sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$HM/multi/agent.env" > "$SANDBOX/multi.env"
+launch() { # launch <profile> — the environment claude gets on <profile>
+  mkdir -p "$MM"; echo "$1" > "$MM/pin"
+  env -i HOME="$HM" PATH=/usr/bin:/bin ANTHROPIC_API_KEY="$AKEY" CLAUDE_CODE_OAUTH_TOKEN="$OKEY" \
+      DEEPSEEK_API_KEY="$DKEY" bash "$HM/multi/scripts/claude.sh" "$SANDBOX/multi.env" 2>&1
+  rm -f "$MM/pin"
+}
+assert_contains "claude-api sends its key"     "$(launch claude-api)"   "ANTHROPIC_API_KEY=$AKEY"
+assert_contains "claude-token sends its token" "$(launch claude-token)" "CLAUDE_CODE_OAUTH_TOKEN=$OKEY"
+R="$(launch deepseek)"
+assert_contains "deepseek sends its key to DeepSeek" "$R" "ANTHROPIC_AUTH_TOKEN=$DKEY"
+assert_contains "deepseek points claude at DeepSeek" "$R" "ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic"
+R="$(launch claude-login)"
+assert_lacks "claude-login leaves claude on its stored login" "$R" "ANTHROPIC_"
+
+# The chain's first usable profile is picked. claude-login needs a stored login.
+rm -rf "$MM"
+R="$(env -i HOME="$HM" PATH=/usr/bin:/bin bash "$HM/multi/scripts/claude.sh" "$SANDBOX/multi.env" 2>&1)"
+assert_eq "home is skipped while it has no login" "$(cat "$MM/active")" "claude-api"
+mkdir -p "$HM/.claude"; echo '{"login":"one"}' > "$HM/.claude/.credentials.json"
+env -i HOME="$HM" PATH=/usr/bin:/bin bash "$HM/multi/scripts/claude.sh" "$SANDBOX/multi.env" >/dev/null 2>&1
+assert_eq "home is used once it has a login" "$(cat "$MM/active")" "claude-login"
+
+# A switch continues the conversation on the same endpoint. claude --continue with
+# nothing to continue exits 1 at once, which must start a new conversation, not loop.
+cat > "$SANDBOX/cont-claude" <<'EOF'
+#!/bin/bash
+echo "claude $*" >> "$CONT_LOG"
+case "$*" in *--continue*) exit "${CONT_RC:-1}" ;; esac
+EOF
+chmod +x "$SANDBOX/cont-claude"
+sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/cont-claude|" "$HM/multi/agent.env" > "$SANDBOX/cont.env"
+cont() { # cont <exit status of claude --continue> — how claude was started
+  : > "$SANDBOX/cont.log"
+  env -i HOME="$HM" PATH=/usr/bin:/bin CONT_LOG="$SANDBOX/cont.log" CONT_RC="$1" \
+      bash "$HM/multi/scripts/claude.sh" "$SANDBOX/cont.env" >/dev/null 2>&1
+  tr '\n' '|' < "$SANDBOX/cont.log"
+}
+printf 'continue\nnote\n' > "$MM/switch"
+assert_eq "a switch on one endpoint continues the conversation" "$(cont 0)" \
+  "claude --dangerously-skip-permissions --continue|"
+assert_eq "with nothing to continue, a new conversation starts at once" "$(cont 1)" \
+  "claude --dangerously-skip-permissions --continue|claude --dangerously-skip-permissions|"
+printf 'fresh\nnote\n' > "$MM/switch"
+assert_eq "a switch to another endpoint starts a new conversation" "$(cont 1)" "claude --dangerously-skip-permissions|"
+rm -f "$MM/switch"
+assert_eq "an ordinary start never continues" "$(cont 1)" "claude --dangerously-skip-permissions|"
+
+# A private profile in the workspace joins the chain without touching the repository.
+mkdir -p "$HM/priv/providers"
+cat > "$HM/priv/providers/gateway.sh" <<'EOF'
+LABEL="Company gateway"
+ENDPOINT=gateway
+SECRETS="GATEWAY_KEY"
+env_for_claude() { export ANTHROPIC_BASE_URL=https://gateway.invalid ANTHROPIC_AUTH_TOKEN="$GATEWAY_KEY"; }
+EOF
+OUT="$(run_install "$HM" priv MODEL_CHAIN=gateway,claude-api GATEWAY_KEY=" gk-private " ANTHROPIC_API_KEY="$AKEY")"
+assert_contains "a private profile can be in the chain" "$OUT" "Done."
+assert_contains "a private profile's key reaches agent.env, trimmed" "$(cat "$HM/priv/agent.env")" "GATEWAY_KEY=gk-private"
+sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$HM/priv/agent.env" > "$SANDBOX/priv.env"
+R="$(env -i HOME="$HM" PATH=/usr/bin:/bin ANTHROPIC_API_KEY="$AKEY" bash "$HM/priv/scripts/claude.sh" "$SANDBOX/priv.env" 2>&1)"
+assert_contains "the private profile runs as home" "$R" "ANTHROPIC_AUTH_TOKEN=gk-private"
+assert_lacks "the Anthropic key stays away from the gateway" "$R" "$AKEY"
+
+mkdir -p "$SANDBOX/hm3/bad/providers"; printf 'LABEL=half\nENDPOINT=x\n' > "$SANDBOX/hm3/bad/providers/half.sh"
+OUT="$(run_install "$SANDBOX/hm3" bad 2>&1 || true)"
+assert_contains "a profile with no env_for_claude is refused" "$OUT" "is broken"
+rm "$SANDBOX/hm3/bad/providers/half.sh"; cp "$REPO/providers/claude-api.sh" "$SANDBOX/hm3/bad/providers/auto.sh"
+OUT="$(run_install "$SANDBOX/hm3" bad 2>&1 || true)"
+assert_contains "a profile can't take a command's name" "$OUT" "is a command name"
 
 # shell environment must beat the .env file
 OUT="$(env -i HOME="$SANDBOX/h3b" PATH="$STUB:/usr/local/bin:/usr/bin:/bin" \
@@ -852,6 +982,164 @@ assert_contains "tier 1 records the limit for a human" \
   "$(cat "$SANDBOX/state-solo/notify.log" 2>/dev/null)" "use /login"
 assert_nofile "tier 1 waits on no chat reply" "$SANDBOX/state-solo/relogin/stage"
 
+# With MODEL_CHAIN the watchdog moves to the next profile instead of pausing, and goes
+# back up the chain once a better one can be used again. multi's chain is
+# claude-login,claude-api,deepseek, and it has a stored login, a key and a DeepSeek key.
+MW="$HM/multi"; TL2="$SANDBOX/multi-tmux.log"; MLIMIT="You've hit your limit · resets Dec 31, 2099, 3pm (UTC)"
+mw() { # mw <pane> [env file] — one watchdog pass
+  env HOME="$HM" AGENT_ENV="${2:-$MW/agent.env}" FAKE_PANE="$1" PATH="$STUB:$PATH" SENDKEYS_LOG="$SK" \
+      SYSTEMCTL_LOG="$SANDBOX/sc.log" TMUX_LOG="$TL2" bash "$MW/scripts/watchdog.sh" 2>&1
+}
+msh() { # msh <args> — model.sh by hand
+  env HOME="$HM" AGENT_ENV="$MW/agent.env" FAKE_PANE="multi loop idle" PATH="$STUB:$PATH" TMUX_LOG="$TL2" \
+      bash "$MW/scripts/model.sh" "$@" 2>&1
+}
+restarts() { grep -c '^kill-session$' "$TL2"; }
+mreset() { rm -rf "$MS"; mkdir -p "$MM"; echo "${1:-claude-login}" > "$MM/active"; : > "$TL2"; }
+booted() { echo "$1" > "$MM/active"; rm -f "$MM/switch" "$MM/last-switch"; : > "$TL2"; }  # claude.sh after a restart
+
+mreset
+R="$(mw "$MLIMIT")"
+assert_contains "a usage limit moves to the next profile" "$R" "ALERT[model-switch]: switched from claude-login to claude-api"
+assert_contains "the alert says when it goes back" "$R" "switches back once claude-login can be used again"
+assert_eq "the switch restarts claude" "$(restarts)" "1"
+assert_lacks "no pause while another profile works" "$R" "paused until"
+assert_eq "a switch on one endpoint continues the conversation" "$(head -n 1 "$MM/switch")" "continue"
+assert_contains "the switch note keeps the backlog" "$(cat "$MM/switch")" "do NOT move the cursor to EOF"
+assert_lacks "no account-switch offer once another profile works" "$(cat "$MS/notify.log" 2>/dev/null)" "/login"
+R="$(FAKE_NO_SESSION=1 mw "")"
+assert_contains "the session ended by a switch is not restarted twice" "$R" "restarting on another model"
+assert_eq "so the restart cooldown is not used up" "$(restarts)" "1"
+
+booted claude-api
+R="$(mw 'multi loop idle, next wake 600s')"
+assert_eq "no switch back before the reset" "$(restarts)" "0"
+assert_contains "model.sh shows why home is benched" "$(msh)" "benched: hit its usage limit"
+sed -i 's/^[0-9]* /1 /' "$MM/bench-claude-login"                   # the reset has passed
+R="$(mw 'multi working… (esc to interrupt)')"
+assert_eq "no switch back in the middle of a turn" "$(restarts)" "0"
+assert_contains "the switch back waits for the turn to end" "$R" "once claude finishes its turn"
+R="$(mw 'multi loop idle, next wake 600s')"
+assert_contains "back home once it can be used again" "$R" "ALERT[model-switch]: switched back from claude-api to claude-login"
+assert_eq "going home restarts claude" "$(restarts)" "1"
+
+# A refused credential waits for a human, then home is used again by itself.
+mreset
+R="$(mw "Claude Code can't use your Claude subscription because payment is past due")"
+assert_contains "an unpaid plan moves to the next profile" "$R" "switched from claude-login to claude-api"
+assert_lacks "no login alert while another profile works" "$R" "ALERT[login-expired]"
+booted claude-api
+mw 'multi loop idle, next wake 600s' >/dev/null
+assert_eq "a refused login stays benched" "$(restarts)" "0"
+echo '{"login":"two"}' > "$HM/.claude/.credentials.json"
+R="$(mw 'multi loop idle, next wake 600s')"
+assert_contains "a new login brings it home" "$R" "switched back from claude-api to claude-login"
+
+# Failing requests move on after API_ERROR_ALERT_AFTER tries, for 30 minutes first.
+mreset; MAE="$SANDBOX/multi.apierr"
+sed -e 's/^API_ERROR_WAKE_SECS=.*/API_ERROR_WAKE_SECS=0/' -e 's/^API_ERROR_ALERT_AFTER=.*/API_ERROR_ALERT_AFTER=1/' \
+    "$MW/agent.env" > "$MAE"
+R="$(mw '  ⎿  API Error: 529 overloaded_error' "$MAE")"
+assert_contains "failing requests move to the next profile" "$R" "switched from claude-login to claude-api"
+assert_lacks "no degraded alert once another profile works" "$R" "ALERT[api-errors]"
+W1="$(( $(cut -d' ' -f1 "$MM/bench-claude-login") - $(date +%s) ))"
+[ "$W1" -gt 1700 ] && [ "$W1" -le 1800 ] && ok "failing requests bench a profile for 30 minutes" \
+  || bad "failing requests bench a profile for 30 minutes" "got ${W1}s"
+
+# What stops a switch.
+mreset; echo claude-login > "$MM/pin"
+R="$(mw "$MLIMIT")"
+assert_contains "a profile chosen by hand pauses at its limit" "$R" "paused until"
+assert_eq "and claude stays on it" "$(restarts)" "0"
+mreset
+R="$(FAKE_ATTACHED=1 mw "$MLIMIT")"
+assert_contains "no switch while a human is attached" "$R" "while a human is attached"
+assert_eq "an attached human keeps the session" "$(restarts)" "0"
+mreset; for i in 1 2 3 4; do date +%s >> "$MM/switches"; done
+R="$(mw "$MLIMIT")"
+assert_contains "at most 4 switches an hour, then an alert" "$R" "ALERT[model-switch-limit]"
+assert_contains "past the hourly limit it pauses as before" "$R" "paused until"
+mreset; echo "4102444800 x busy" > "$MM/bench-claude-api"; echo "4102444800 x busy" > "$MM/bench-deepseek"
+R="$(mw "$MLIMIT")"
+assert_contains "with the whole chain down it pauses as before" "$R" "paused until"
+assert_contains "and alerts about the limit as before" "$R" "ALERT[usage-limit]"
+assert_contains "on claude-login it offers the account switch" "$(cat "$MS/notify.log" 2>/dev/null)" "use /login"
+mreset claude-api; echo "4102444800 x busy" > "$MM/bench-claude-login"; echo "4102444800 x busy" > "$MM/bench-deepseek"
+R="$(mw "$MLIMIT")"
+assert_lacks "no account-switch offer on another profile" "$(cat "$MS/notify.log" 2>/dev/null)" "/login"
+mreset; echo "4102444800 x busy" > "$MM/bench-claude-api"
+R="$(mw "$MLIMIT")"
+assert_contains "the chain skips a benched profile" "$R" "switched from claude-login to deepseek"
+assert_eq "a switch to another endpoint starts a new conversation" "$(head -n 1 "$MM/switch")" "fresh"
+
+# Found on the real stack: claude --continue draws the old conversation again, with the
+# failure that caused the switch, and the new profile must not be blamed for it.
+mreset claude-token; date +%s > "$MM/before"
+printf 'continue\nMODEL SWITCH (test): note\n' > "$MM/switch"; echo "$(date +%s) claude-api claude-token test" > "$MM/last-switch"
+R="$(mw '● Please run /login · Invalid API key · Fix external API key')"
+assert_contains "a switched session is left alone until its prompt is pasted" "$R" "waiting for its prompt"
+assert_eq "so the redrawn failure switches nothing" "$(restarts)" "0"
+echo "$(( $(date +%s) - 400 )) claude-api claude-token test" > "$MM/last-switch"
+assert_contains "but not for longer than 5 minutes" "$(mw '● Please run /login · Invalid API key')" "switched from claude-token"
+# On the home profile, so that going home can't be what switches.
+mreset
+R="$(mw "● Please run /login · Invalid API key · Fix external API key
+❯ /loop You are multi
+  MODEL SWITCH (2026-12-15T00:00:00Z): claude-api had its key refused.
+● Reading the queue.")"
+assert_lacks "a refused key above the switch note is history" "$R" "ALERT"
+assert_eq "and switches nothing" "$(restarts)" "0"
+R="$(mw "  MODEL SWITCH (2026-12-15T00:00:00Z): claude-api had its key refused.
+● Please run /login · Invalid API key · Fix external API key")"
+assert_contains "a refused key below the switch note is the new profile's" "$R" "switched from claude-login"
+mreset
+R="$(mw "$MLIMIT
+  MODEL SWITCH (2026-12-15T00:00:00Z): claude-api hit its usage limit.
+❯ ")"
+assert_lacks "a usage limit above the switch note is history" "$R" "ALERT"
+assert_eq "and switches nothing either" "$(restarts)" "0"
+rm -f "$MM/before"
+
+# Without MODEL_CHAIN nothing switches, and an unpaid Claude plan now alerts.
+rm -rf "$SANDBOX/state-nova/watchdog"
+R="$(wd "Claude Code can't use your Claude subscription because payment is past due")"
+assert_contains "an unpaid Claude plan alerts" "$R" "ALERT[login-expired]"
+assert_lacks "with one profile nothing switches" "$R" "model-switch"
+
+# By hand: switch and stay, refuse what can't work, then follow the chain again.
+mreset claude-login
+R="$(msh deepseek)"
+assert_contains "a profile can be chosen by hand" "$R" "switching multi to deepseek"
+assert_eq "choosing by hand restarts claude" "$(restarts)" "1"
+assert_eq "the choice is kept" "$(cat "$MM/pin")" "deepseek"
+assert_contains "the note says who chose it, without addressing the owner as 'you'" "$(cat "$MM/switch")" "the owner chose deepseek by hand"
+# Found on the real stack: in the minute between sessions, show said "not running".
+R="$(FAKE_NO_SESSION=1 msh)"
+assert_contains "between sessions, show says claude is restarting" "$R" "multi is restarting on deepseek"
+assert_contains "show gives the reason for the last switch" "$R" "claude-login to deepseek, because the owner chose deepseek by hand"
+booted deepseek
+R="$(msh)"
+assert_contains "show names the profile in use" "$R" "multi runs on deepseek (DeepSeek)"
+assert_contains "show says it was chosen by hand" "$R" "Chosen by hand"
+assert_contains "show lists the chain" "$R" "claude-api     Anthropic API key"
+R="$(mw "$MLIMIT")"
+assert_eq "the watchdog leaves a hand-picked profile alone" "$(restarts)" "0"
+assert_contains "an unknown profile is refused" "$(msh nope)" "there is no profile named 'nope'"
+sed 's/^CLAUDE_CODE_OAUTH_TOKEN=.*/CLAUDE_CODE_OAUTH_TOKEN=/' "$MW/agent.env" > "$SANDBOX/notoken.env"
+assert_contains "a profile without its key is refused" \
+  "$(env HOME="$HM" AGENT_ENV="$SANDBOX/notoken.env" PATH="$STUB:$PATH" bash "$MW/scripts/model.sh" claude-token 2>&1)" \
+  "CLAUDE_CODE_OAUTH_TOKEN is not set"
+assert_eq "a refused choice changes nothing" "$(cat "$MM/pin")" "deepseek"
+: > "$TL2"
+R="$(msh auto)"
+assert_contains "auto follows the chain again" "$R" "switching to claude-login"
+assert_nofile "auto forgets the choice" "$MM/pin"
+mreset
+R="$(FAKE_NO_SESSION=1 msh claude-api)"
+assert_contains "a stopped agent starts on the profile chosen" "$R" "will start on claude-api"
+assert_eq "a stopped agent is not restarted" "$(restarts)" "0"
+rm -rf "$MS"
+
 # ═════════════════════════ 10. container supervision ═════════════════════════
 section "10. Container supervision (SUPERVISOR=container)"
 bash -n "$REPO/docker/entrypoint.sh" && ok "entrypoint.sh parses" || bad "entrypoint.sh parses"
@@ -904,6 +1192,39 @@ env AGENT_ENV="$HC/box/agent.env" BOOTSTRAP_DELAY_SECS=0 \
 RP=$!; sleep 1; kill -TERM -- "-$RP" 2>/dev/null; wait "$RP" 2>/dev/null
 assert_contains "no auto-paste onto the API key question" "$(cat "$BL")" "skipping auto-bootstrap"
 
+# After a model switch the paste carries model.sh's note, once, so the agent answers the
+# messages that arrived meanwhile instead of skipping them.
+PL="$SANDBOX/paste.log"; BM="$SANDBOX/state-box/model"; mkdir -p "$BM"
+paste_run() {
+  : > "$PL"
+  env AGENT_ENV="$HC/box/agent.env" BOOTSTRAP_DELAY_SECS=0 FAKE_PANE='box loop idle' PASTE_LOG="$PL" \
+      SENDKEYS_LOG="$SK" PATH="$STUB:$PATH" setsid bash "$HC/box/scripts/run.sh" > "$BL" 2>&1 &
+  RP=$!; sleep 3; kill -TERM -- "-$RP" 2>/dev/null; wait "$RP" 2>/dev/null   # the paste waits 1s for Enter
+}
+printf 'continue\nMODEL SWITCH (test): do NOT move the cursor to EOF.\n' > "$BM/switch"
+paste_run
+assert_contains "after a switch the prompt is pasted" "$(head -n 1 "$PL")" "/loop"
+assert_contains "with the switch note at its end" "$(tail -n 1 "$PL")" "MODEL SWITCH (test)"
+assert_contains "the runner says it added the note" "$(cat "$BL")" "with the model-switch note"
+assert_nofile "the note is used once" "$BM/switch"
+paste_run
+assert_lacks "the next start pastes the plain prompt" "$(cat "$PL")" "MODEL SWITCH"
+
+# Found on the real stack: a switch can end the session and start the next one inside
+# the paste delay. The old session's paste must not paste, or take the next one's note.
+SIDF="$SANDBOX/session-id"; echo '$1' > "$SIDF"
+printf 'fresh\nMODEL SWITCH (next): the next session\x27s note\n' > "$BM/switch"; : > "$PL"
+env AGENT_ENV="$HC/box/agent.env" BOOTSTRAP_DELAY_SECS=1 FAKE_PANE='box loop idle' PASTE_LOG="$PL" \
+    FAKE_SESSION_ID_FILE="$SIDF" SENDKEYS_LOG="$SK" PATH="$STUB:$PATH" setsid bash "$HC/box/scripts/run.sh" > "$BL" 2>&1 &
+RP=$!
+# End the session only after run.sh has read its id, which it does before logging this.
+for _ in $(seq 20); do grep -q 'session live' "$BL" 2>/dev/null && break; sleep 0.1; done
+echo '$2' > "$SIDF"; sleep 3; kill -TERM -- "-$RP" 2>/dev/null; wait "$RP" 2>/dev/null
+assert_eq "an ended session's prompt is not pasted" "$(cat "$PL")" ""
+assert_contains "the runner says why" "$(cat "$BL")" "has ended"
+assert_file "the next session's note is left for it" "$BM/switch"
+rm -f "$BM/switch"
+
 entry() { # entry <out> — start the entrypoint in its own process group
   env -i HOME="$HC" PATH="$STUB:/usr/local/bin:/usr/bin:/bin" AGENT=box WORKSPACE="$HC/box" \
       STATE_DIR="$SANDBOX/state-box" ENV_FILE=/nonexistent SUPERVISOR=container \
@@ -930,7 +1251,7 @@ bash -n "$REPO/semperwake" && ok "semperwake parses" || bad "semperwake parses"
 # A copy, because `new` writes under its own agents/ directory.
 CLI="$SANDBOX/cli"; mkdir -p "$CLI/agents"
 cp -R "$REPO/agents/example" "$CLI/agents/example"
-cp -R "$REPO/prompts" "$REPO/compose.yaml" "$REPO/semperwake" "$CLI/"
+cp -R "$REPO/prompts" "$REPO/providers" "$REPO/compose.yaml" "$REPO/semperwake" "$CLI/"
 DL="$SANDBOX/docker.log"; : > "$DL"
 sw() { env PATH="$STUB:$PATH" DOCKER_LOG="$DL" bash "$CLI/semperwake" "$@" 2>&1; }
 fill() { sed -i '/<ONE PARAGRAPH/,/>$/d; /<FILL IN/,/>$/d; s/<OWNER_NAME>/Owner/g' "$1"; }
@@ -1023,6 +1344,86 @@ assert_contains "job rejects unsafe names" "$(sw job alpha 'x"; rm -rf /')" "usa
 L="$(sw list)"
 assert_contains "list shows agents"   "$L" "alpha"
 assert_lacks "list hides the template" "$L" "example"
+
+# Models from the CLI: show and switch through the agent's own model.sh, and set up a
+# chain and its keys without editing .env by hand.
+sw new delta --owner Owner >/dev/null; fill "$CLI/agents/delta/BOOTSTRAP-PROMPT.txt"
+DENV="$CLI/agents/delta/.env"
+: > "$DL"; sw model delta >/dev/null
+assert_contains "model runs the agent's model.sh" "$(cat "$DL")" "model.sh"
+# Found on the real stack: exec and run skip the entrypoint that sets AGENT_ENV.
+assert_contains "model tells model.sh where agent.env is" "$(cat "$DL")" 'AGENT_ENV="$WORKSPACE/agent.env"'
+assert_contains "a stopped agent is installed first" "$(cat "$DL")" "run --rm -T agent"
+assert_contains "with no profile named, model shows" "$(cat "$DL")" "sh show"
+: > "$DL"; sw model delta deepseek >/dev/null
+assert_contains "model passes the profile on" "$(cat "$DL")" "sh deepseek"
+assert_contains "model refuses a malformed name" "$(sw model delta 'Deep Seek')" "usage:"
+
+R="$(sw model delta chain claude-login,nope)"
+assert_contains "chain refuses an unknown profile" "$R" "there is no profile named 'nope'"
+assert_eq "a refused chain is not saved" "$(grep -c '^MODEL_CHAIN=' "$DENV")" "0"
+R="$(sw model delta chain 'claude-login, deepseek')"
+assert_eq "chain saves MODEL_CHAIN" "$(grep '^MODEL_CHAIN=' "$DENV")" "MODEL_CHAIN=claude-login,deepseek"
+assert_contains "chain names the keys still missing" "$R" "Not set yet: DEEPSEEK_API_KEY"
+assert_contains "a stopped agent uses it when it starts" "$R" "takes effect when delta starts"
+R="$(sw check delta)"
+assert_contains "check reads the chain" "$R" "ok    model claude-login is set up"
+assert_contains "check warns about a missing key" "$R" "warn  model deepseek needs DEEPSEEK_API_KEY"
+assert_contains "a missing key does not block the agent" "$R" "delta is ready."
+sed -i 's/^MODEL_CHAIN=.*/MODEL_CHAIN=claude-login,ghost/' "$DENV"
+assert_contains "check fails an unknown profile" "$(sw check delta)" "FAIL  MODEL_CHAIN names 'ghost'"
+
+# setup asks for the provider, then for Anthropic whether it is an API key or a
+# subscription, then which subscription, then the keys, and then for fallbacks.
+R="$(printf '1\n2\n1\n1\n1\nsk-ant-api03-setupsecret\n2\nsk-deepsetupsecret\ndeepseek-v4-pro[1m]\n\n' | sw model delta setup)"
+assert_contains "setup asks for the provider first" "$R" "Which provider should delta use first?"
+assert_contains "Anthropic offers an API key"      "$R" "1) API key, billed to your Anthropic API account, per token"
+assert_contains "or a Claude subscription"         "$R" "2) Claude subscription, billed to your Claude plan"
+assert_contains "a subscription is a login or a token" "$R" "Which Claude subscription?"
+assert_contains "setup offers fallbacks"           "$R" "Add a fallback"
+assert_eq "setup saves the chain in the order chosen" "$(grep '^MODEL_CHAIN=' "$DENV")" "MODEL_CHAIN=claude-login,claude-api,deepseek"
+assert_eq "setup saves the API key"      "$(grep '^ANTHROPIC_API_KEY=' "$DENV")" "ANTHROPIC_API_KEY=sk-ant-api03-setupsecret"
+assert_eq "setup saves the DeepSeek key" "$(grep '^DEEPSEEK_API_KEY=' "$DENV")" "DEEPSEEK_API_KEY=sk-deepsetupsecret"
+assert_eq "setup saves a chosen setting" "$(grep '^DEEPSEEK_MODEL=' "$DENV")" "DEEPSEEK_MODEL=deepseek-v4-pro[1m]"
+assert_lacks "setup never prints a key" "$R" "setupsecret"
+assert_eq "the agent's .env stays private" "$(stat -c '%a' "$DENV")" "600"
+assert_contains "setup points to the login a subscription needs" "$R" "./semperwake login delta"
+assert_contains "check accepts what setup wrote" "$(sw check delta)" "ok    model deepseek is set up"
+
+R="$(printf '9\n1\n1\n\n\n' | sw model delta setup)"
+assert_contains "a wrong number is asked again" "$R" "Type a number from 1 to 2."
+assert_contains "a key already set can be kept" "$R" "ANTHROPIC_API_KEY is set"
+assert_eq "Enter keeps it" "$(grep '^ANTHROPIC_API_KEY=' "$DENV")" "ANTHROPIC_API_KEY=sk-ant-api03-setupsecret"
+assert_eq "a one-model chain is saved" "$(grep '^MODEL_CHAIN=' "$DENV")" "MODEL_CHAIN=claude-api"
+R="$(printf '2\nsk-bad"quote\n' | sw model delta setup)"
+assert_contains "a key .env can't hold is refused" "$R" "can't hold"
+assert_eq "and the old key is kept" "$(grep '^DEEPSEEK_API_KEY=' "$DENV")" "DEEPSEEK_API_KEY=sk-deepsetupsecret"
+
+# In a terminal, model offers a numbered menu to switch.
+if command -v script >/dev/null; then
+  : > "$DL"
+  printf '4\n' | script -qec "env PATH='$STUB:$PATH' DOCKER_LOG='$DL' bash '$CLI/semperwake' model delta" /dev/null \
+    > "$SANDBOX/tty.out" 2>&1
+  assert_contains "in a terminal, model offers the switch" "$(cat "$SANDBOX/tty.out")" "Switch delta to another model?"
+  assert_contains "the profile picked is switched to" "$(tail -n 1 "$DL")" "sh deepseek"
+else printf '  - skipped (no script): the terminal menu\n'; fi
+
+# A model added as a profile shows up in setup, with nothing else changed.
+mkdir -p "$CLI/agents/delta/providers"
+cat > "$CLI/agents/delta/providers/gateway.sh" <<'EOF'
+LABEL="Company gateway"
+PROVIDER="Company gateway"
+METHOD="API key"
+BILLED="your company"
+ENDPOINT=gateway
+SECRETS="GATEWAY_KEY"
+env_for_claude() { export ANTHROPIC_BASE_URL=https://gateway.invalid ANTHROPIC_AUTH_TOKEN="$GATEWAY_KEY"; }
+EOF
+R="$(printf '3\ngk-setupvalue\n\n' | sw model delta setup)"
+assert_contains "a new profile is offered as a provider" "$R" "3) Company gateway"
+assert_eq "its key is saved" "$(grep '^GATEWAY_KEY=' "$DENV")" "GATEWAY_KEY=gk-setupvalue"
+assert_eq "it can be home" "$(grep '^MODEL_CHAIN=' "$DENV")" "MODEL_CHAIN=gateway"
+assert_contains "check knows it" "$(sw check delta)" "ok    model gateway is set up"
 
 # ═════════════════════════ 12. hermeticity ═════════════════════════
 section "12. Hermeticity"

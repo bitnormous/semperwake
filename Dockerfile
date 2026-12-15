@@ -20,6 +20,7 @@ RUN usermod -u "$AGENT_UID" node \
 
 COPY install.sh /opt/semperwake/install.sh
 COPY prompts/ /opt/semperwake/prompts/
+COPY providers/ /opt/semperwake/providers/
 COPY docker/entrypoint.sh /opt/semperwake/docker/entrypoint.sh
 
 # The image, not claude, decides the version: see the pin above.

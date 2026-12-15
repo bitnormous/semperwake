@@ -253,6 +253,60 @@ It matches the wording of Claude Code 2.1, which isn't a stable interface. The t
 stubbed panes and a real tmux pane printing the same text, not a real limit. If a limit goes by
 without a `held for the usage limit` line in the nudger's log, check the wording first.
 
+### An unpaid Claude plan reads as a healthy agent
+
+When a Claude plan's payment fails, `claude` keeps running and its pane keeps changing, but every
+turn fails with `Claude Code can't use your Claude subscription … payment is past due`. None of the
+login checks matched that wording, so the watchdog logged `ok` every two minutes while one real
+agent sat idle until someone looked at its screen.
+
+**The check:** each model profile lists, in `DEAD`, the text its provider shows when only a human
+can fix it, and the watchdog matches the active profile's list next to its own. To see what the
+agent is matching right now:
+
+```bash
+AGENT_ENV=<workspace>/agent.env <workspace>/scripts/model.sh dead
+# can.t use your claude subscription|payment is past due
+```
+
+With `MODEL_CHAIN`, the next profile takes over until the plan is paid and the login changes.
+Without one, it raises `ALERT[login-expired]`. A provider whose refusals aren't listed fails the same
+quiet way, so add the text to its profile when you first see it.
+
+### A continued conversation replays the failure that ended it
+
+After a model switch on the same endpoint, `claude --continue` draws the old conversation, including
+the `Invalid API key` that caused the switch. The next watchdog pass read it as the new profile's
+failure and switched again, so a test agent with three profiles ran through all of them in about
+two minutes, blaming each for the one before. Found by running the chain against the real `claude`.
+
+**The check:** after each switch the agent's log should show the watchdog waiting, then a paste with
+the note, and only then a verdict on the new profile:
+
+```bash
+./semperwake logs <agent> | grep -E 'model-switch|waiting for its prompt|with the model-switch note'
+```
+
+A `model-switch` alert with no `waiting for its prompt` line before the next one means the history was
+read as current.
+
+### A late paste deletes the next session's note
+
+`run.sh` pastes the prompt 25 seconds after starting `claude`. A switch inside that window ended the
+session, and its paste then found no session, skipped every branch and deleted the switch note that
+belonged to the session after it. That session started with the plain prompt, whose first step skips
+the queue backlog, so messages that came in during the switch went unanswered without any error.
+
+**The check:** every switch should be followed by exactly one paste with the note:
+
+```bash
+./semperwake logs <agent> | grep -cE 'ALERT\[model-switch\]'
+./semperwake logs <agent> | grep -c 'with the model-switch note'
+```
+
+The counts can differ by one only while a switch is in progress, or after a human attached, which
+skips the paste.
+
 ### A typed `/login` stays on screen and reads as an expired login
 
 After a successful `/login`, the pane still shows `❯ /login`. A login check that matches `/login`

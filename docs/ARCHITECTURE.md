@@ -177,9 +177,10 @@ Runs every 2 minutes. Checks are ordered by *how silently* each failure kills th
 |---|---|---|
 | Unit inactive | nothing running | `systemctl start` |
 | tmux session missing while unit active | runner alive, session gone | restart (cooldown-guarded) |
-| Login/credential error, or the API key question, in pane | agent can't think | **alert a human — do not restart** |
-| Usage limit from the newest turn | agent can't think until the reset, pane still moving | alert once, **offer the owner an account switch**, pause, wake after the reset |
-| API error after `claude`'s own retries | turn ended, loop not rescheduled | wake with backoff; alert after `API_ERROR_ALERT_AFTER` |
+| Login/credential error, the API key question, or the profile's own `DEAD` text, in pane | agent can't think | next profile in `MODEL_CHAIN`, else **alert a human — do not restart** |
+| Usage limit from the newest turn | agent can't think until the reset, pane still moving | next profile in `MODEL_CHAIN`, else alert once, **offer the owner an account switch**, pause, wake after the reset |
+| API error after `claude`'s own retries | turn ended, loop not rescheduled | wake with backoff; after `API_ERROR_ALERT_AFTER`, next profile in `MODEL_CHAIN`, else alert |
+| All of the above clear, on a fallback profile | a better profile may work again | switch back up the chain, between turns |
 | Context full | every request fails | `/compact`, then a guarded restart |
 | Pane byte-identical too long | loop frozen | re-paste prompt, else restart |
 | Pane has no loop markers | bare `claude`, no prompt | re-paste prompt |
@@ -228,6 +229,38 @@ the code. The watchdog skips its own checks, which would call the screen an expi
 unanswered screen closes after `RELOGIN_TIMEOUT_SECS`, so the agent still resumes at the reset by
 itself. Only the owner's DM, or `ALERT_CHANNEL`, can answer, and a code must match the link it came
 from. Without a chat provider, the offer goes to `notify.log` with instructions for a human.
+
+**Why model profiles?** Each way of running `claude`, such as a Claude login, an Anthropic API key or
+DeepSeek, is a file in `providers/` naming its endpoint, its secrets and the text its provider shows
+when only a human can help. Everything else reads those files, so adding a model is one file:
+
+| Piece | What it does with the profiles |
+|---|---|
+| `install.sh` | Checks each profile's fields, writes every profile's secrets and settings into `agent.env`, and copies the shipped profiles into `scripts/providers/` |
+| `scripts/claude.sh` | Asks `model.sh pick` for a profile, withholds every profile's secrets, then runs that profile's `env_for_claude` |
+| `scripts/model.sh` | Knows `MODEL_CHAIN`, which profiles are usable, which are benched and why, and does every switch |
+| `scripts/watchdog.sh` | Matches the active profile's `DEAD` text, and calls `model.sh fail` or `model.sh home` |
+| `semperwake model` | Runs `model.sh` in the container, and `setup` builds the chain from each profile's `PROVIDER`, `METHOD` and `SECRETS` |
+
+`model.sh` keeps its state in `STATE_DIR/model/`: the profile `claude` runs on, a pin when a human
+chose one, and one bench file per failed profile. A bench holds a time, or `dead` with a hash of the
+credential, so a profile with a refused key comes back as soon as the key changes. A switch writes a
+note and kills the tmux session, which restarts `claude` under either supervisor. `claude.sh` reads
+the note to continue the conversation when the new profile has the same `ENDPOINT`, and `run.sh`
+adds it to the pasted prompt, because the prompt's first steps otherwise skip the queue backlog.
+`claude --continue` with nothing to continue exits at once, so `claude.sh` starts a new conversation
+when that happens, rather than restarting in a loop.
+
+The guards: no automatic switch while a human is attached or a profile is pinned; no switch back in
+the middle of a turn (`esc to interrupt` on screen); at most 4 switches an hour; and check 2 leaves a
+session ended by a switch alone for two minutes, so it isn't restarted twice.
+
+`claude --continue` draws the old conversation again, including the failure that caused the switch.
+So the watchdog leaves a new session alone until its prompt and note are pasted (for at most five
+minutes), and from then on reads only what follows the last `MODEL SWITCH (` line. Without that, each
+profile was blamed for the one before it, and a test agent ran through its whole chain in two minutes.
+`run.sh` pastes only into the session it started, because a switch can end that session inside the
+paste delay, and the late paste used to delete the next session's note.
 
 **Why does the installer approve the API key?** `claude` asks before using an `ANTHROPIC_API_KEY`
 from its environment, and the question defaults to `No`. Putting the key in `.env` is the owner's

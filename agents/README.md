@@ -16,8 +16,12 @@ Then describe the agent, and let `check` tell you what's left:
 ```
 
 To use an Anthropic API key instead of a Claude login, set `ANTHROPIC_API_KEY` in the agent's
-`.env` first. To run on DeepSeek's models instead, set `DEEPSEEK_API_KEY`. Either way, `login` is
-still needed once, to accept the permissions warning.
+`.env` first. To run on DeepSeek's models instead, set `DEEPSEEK_API_KEY`. To use several, best
+first, with fallback, run `./semperwake model alpha setup`. Either way, `login` is still needed
+once, to accept the permissions warning.
+
+An agent's own model profiles, such as a company gateway, go in `agents/<name>/providers/`. See
+[providers/README.md](../providers/README.md).
 
 Use lowercase letters, digits and hyphens for the name. If you already have a folder here, `new`
 adds only what's missing and keeps your files.
