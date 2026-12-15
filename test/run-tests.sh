@@ -90,14 +90,15 @@ assert_file ".env.example shipped"     "$REPO/.env.example"
 grep -q '^\.env$' "$REPO/.gitignore"   && ok ".env is gitignored" || bad ".env is gitignored"
 # .env.example must never ship a populated secret
 # A value ending in "..." is a placeholder, such as sk-ant-api03-...
-grep -E '^#?(SLACK_BOT_TOKEN|SLACK_APP_TOKEN|DISCORD_BOT_TOKEN|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)=.+' "$REPO/.env.example" \
+grep -E '^#?(SLACK_BOT_TOKEN|SLACK_APP_TOKEN|DISCORD_BOT_TOKEN|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|DEEPSEEK_API_KEY)=.+' "$REPO/.env.example" \
   | grep -qvE '\.\.\.$' \
   && bad ".env.example carries no real tokens" || ok ".env.example carries no real tokens"
 # every var the installer reads should be documented in .env.example
 for v in AGENT CHAT_PROVIDER OWNER_ID SELF_BOT_ID OWNER_CHANNELS INCIDENT_CHANNELS \
          IDLE_STALL_SECS NUDGE_COOLDOWN_SECONDS TYPING_MAX_SECS \
          USAGE_LIMIT_RETRY_SECS API_ERROR_WAKE_SECS API_ERROR_ALERT_AFTER \
-         SLACK_APP_TOKEN SLACK_BOT_TOKEN DISCORD_BOT_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
+         SLACK_APP_TOKEN SLACK_BOT_TOKEN DISCORD_BOT_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN \
+         DEEPSEEK_API_KEY DEEPSEEK_MODEL; do
   grep -qE "^#?$v=" "$REPO/.env.example" || bad "$v documented in .env.example"
 done
 ok "all config vars documented in .env.example"
@@ -208,6 +209,32 @@ assert_contains "launcher starts claude in the workspace" "$R" "PWD=$HK/keyed"
 R="$(env -i PATH=/usr/bin:/bin bash "$H3/envagent/scripts/claude.sh" \
        <(sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$H3/envagent/agent.env") 2>&1)"
 assert_lacks "no key, no empty key exported" "$R" "ANTHROPIC_API_KEY"
+assert_lacks "no DeepSeek key, Anthropic's endpoint" "$R" "ANTHROPIC_BASE_URL"
+
+# A DeepSeek key points claude at DeepSeek. An Anthropic credential must never go
+# with it, even when the environment already holds one, as it does in Docker.
+OUT="$(run_install "$HK" deep DEEPSEEK_API_KEY=" sk-deepfake0000 " ANTHROPIC_API_KEY="$KEY")"
+assert_contains "install with a DeepSeek key completes" "$OUT" "Done."
+assert_contains "install names the DeepSeek model" "$OUT" "model: DeepSeek (deepseek-flash[1m])"
+assert_contains "install says the Anthropic key is unused" "$OUT" "the Anthropic credential is not used"
+AE="$(cat "$HK/deep/agent.env" 2>/dev/null)"
+assert_contains "DeepSeek key reaches agent.env, trimmed" "$AE" "DEEPSEEK_API_KEY=sk-deepfake0000"
+assert_contains "DeepSeek model defaults to flash"   "$AE" "DEEPSEEK_MODEL=deepseek-flash[1m]"
+sed "s|^CLAUDE_BIN=.*|CLAUDE_BIN=$SANDBOX/fake-claude|" "$HK/deep/agent.env" > "$SANDBOX/deep.env"
+R="$(env -i PATH=/usr/bin:/bin ANTHROPIC_API_KEY="$KEY" CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake \
+       bash "$HK/deep/scripts/claude.sh" "$SANDBOX/deep.env" 2>&1)"
+assert_contains "DeepSeek: launcher sets DeepSeek's endpoint" "$R" "ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic"
+assert_contains "DeepSeek: key sent as the bearer token" "$R" "ANTHROPIC_AUTH_TOKEN=sk-deepfake0000"
+assert_contains "DeepSeek: main model"     "$R" "ANTHROPIC_MODEL=deepseek-flash[1m]"
+assert_contains "DeepSeek: opus alias"     "$R" "ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-flash[1m]"
+assert_contains "DeepSeek: background model" "$R" "ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash"
+assert_contains "DeepSeek: subagent model" "$R" "CLAUDE_CODE_SUBAGENT_MODEL=deepseek-flash"
+assert_lacks "DeepSeek: Anthropic key withheld" "$R" "ANTHROPIC_API_KEY"
+assert_lacks "DeepSeek: OAuth token withheld"   "$R" "CLAUDE_CODE_OAUTH_TOKEN"
+R="$(env -i PATH=/usr/bin:/bin bash "$HK/deep/scripts/claude.sh" \
+       <(sed 's/^DEEPSEEK_MODEL=.*/DEEPSEEK_MODEL=deepseek-v4-pro/' "$SANDBOX/deep.env") 2>&1)"
+assert_contains "DEEPSEEK_MODEL picks the main model" "$R" "ANTHROPIC_MODEL=deepseek-v4-pro"
+assert_contains "DEEPSEEK_MODEL keeps a fast background model" "$R" "ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash"
 
 # shell environment must beat the .env file
 OUT="$(env -i HOME="$SANDBOX/h3b" PATH="$STUB:/usr/local/bin:/usr/bin:/bin" \
@@ -555,6 +582,13 @@ for pane in 'Select login method:' 'Paste code here if prompted >'; do
   assert_lacks "login screen is not re-armed: $pane" "$R" "re-armed"
 done
 rm -rf "$SANDBOX/state-nova/watchdog"
+R="$(wd 'Please run /login · API Error: 401 Authentication Fails, Your api key: ****0000 is invalid')"
+assert_contains "DeepSeek rejected key alerts" "$R" "ALERT[login-expired]"
+rm -rf "$SANDBOX/state-nova/watchdog"
+R="$(wd 'API Error: 402 Insufficient Balance')"
+assert_contains "empty DeepSeek balance alerts at once" "$R" "ALERT[login-expired]"
+assert_lacks "empty balance is not woken like an API error" "$R" "Waking it"
+rm -rf "$SANDBOX/state-nova/watchdog"
 R="$(wd 'Detected a custom API key in your environment  Do you want to use this API key?')"
 assert_contains "API key question alerts" "$R" "ALERT[login-expired]"
 assert_lacks "API key question is not re-armed" "$R" "re-armed"
@@ -730,6 +764,7 @@ assert_lacks "prompt paths are substituted" "$P" "<WORKSPACE>"
 assert_eq "agent .env is mode 600" "$(stat -c '%a' "$CLI/agents/alpha/.env")" "600"
 assert_lacks "no chat settings without a provider" "$(cat "$CLI/agents/alpha/.env")" "OWNER_ID"
 assert_contains "API key is offered, commented out" "$(cat "$CLI/agents/alpha/.env")" "#ANTHROPIC_API_KEY="
+assert_contains "DeepSeek is offered, commented out" "$(cat "$CLI/agents/alpha/.env")" "#DEEPSEEK_API_KEY="
 
 for name in Bad.Name ../escape UPPER -dash example; do
   assert_contains "new rejects '$name'" "$(sw new "$name")" "error:"
@@ -758,7 +793,17 @@ sed -i 's/^ANTHROPIC_API_KEY=.*/ANTHROPIC_API_KEY=not-a-key/' "$CLI/agents/alpha
 R="$(sw check alpha)"
 assert_contains "check warns on a malformed key" "$R" "warn  ANTHROPIC_API_KEY does not start with sk-ant-"
 assert_contains "a malformed key does not block the agent" "$R" "alpha is ready."
-sed -i '/^ANTHROPIC_API_KEY=/d' "$CLI/agents/alpha/.env"
+echo "DEEPSEEK_API_KEY=sk-deep-secret-value" >> "$CLI/agents/alpha/.env"
+R="$(sw check alpha)"
+assert_contains "check sees the DeepSeek key" "$R" "ok    DEEPSEEK_API_KEY is set: the agent runs on DeepSeek"
+assert_contains "check flags the ignored Anthropic key" "$R" "warn  an Anthropic credential is set too"
+assert_lacks "check never prints the DeepSeek key" "$R" "deep-secret-value"
+assert_contains "DeepSeek with a stray key is still ready" "$R" "alpha is ready."
+sed -i -e '/^ANTHROPIC_API_KEY=/d' -e 's/^DEEPSEEK_API_KEY=.*/DEEPSEEK_API_KEY=sk-ant-api03-pasted/' "$CLI/agents/alpha/.env"
+R="$(sw check alpha)"
+assert_contains "check catches an Anthropic key pasted as DeepSeek's" "$R" "warn  DEEPSEEK_API_KEY looks like an Anthropic key"
+assert_lacks "no stray-credential warning without one" "$R" "is set too"
+sed -i '/^DEEPSEEK_API_KEY=/d' "$CLI/agents/alpha/.env"
 : > "$DL"; sw up alpha >/dev/null
 L="$(cat "$DL")"
 assert_contains "up starts the named agent" "$L" "AGENT=alpha compose"

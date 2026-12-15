@@ -15,7 +15,7 @@ and debug.
 systemd (Restart=always)
   └── run.sh                     blocks until the session dies
         └── tmux session         detached, 220x60
-              └── claude.sh          exports the model credential from agent.env
+              └── claude.sh          exports the model credential (or DeepSeek's endpoint) from agent.env
                     └── claude --dangerously-skip-permissions
 ```
 
@@ -24,6 +24,13 @@ the tmux server, not from the command that created it. If the agent's user alrea
 server running, a key exported by `run.sh` never reaches `claude`. Reading `agent.env` inside the
 pane works either way, and exporting only `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` keeps
 the bot tokens out of `claude`'s environment on a native install.
+
+**How does DeepSeek fit?** With `DEEPSEEK_API_KEY` set, `claude.sh` sets `ANTHROPIC_BASE_URL` to
+DeepSeek's Anthropic-compatible endpoint and passes the key as `ANTHROPIC_AUTH_TOKEN`, with the model
+settings from DeepSeek's Claude Code guide. It unsets both Anthropic credentials rather than skipping
+them, because in Docker the container's environment already holds them. `ANTHROPIC_AUTH_TOKEN`
+outranks a stored Claude login, so `claude` sends only the DeepSeek key. Nothing else changes: the
+same `claude` runs under the same supervision.
 
 **Why tmux at all?** Claude Code needs a TTY. More usefully, tmux gives you three things no
 `nohup`/`&` approach does:

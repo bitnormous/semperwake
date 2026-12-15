@@ -45,8 +45,9 @@ This takes you from a fresh clone to a running agent with Docker.
 ### Before you start
 
 - [Docker](https://docs.docker.com/get-started/get-docker/) with Compose 2.24 or later
-- A [Claude Code](https://claude.com/claude-code) account, or an Anthropic API key from
-  [console.anthropic.com](https://console.anthropic.com)
+- A [Claude Code](https://claude.com/claude-code) account, an Anthropic API key from
+  [console.anthropic.com](https://console.anthropic.com), or a DeepSeek API key from
+  [platform.deepseek.com](https://platform.deepseek.com)
 
 This has been tested on macOS. Linux should also work, and Windows would need WSL2. You don't need
 Node, Python or tmux on your machine, because they're in the image.
@@ -179,13 +180,14 @@ notes and tokens. To version an agent, give its folder its own private repositor
 
 ## Model access
 
-Each agent reaches the model in one of three ways. Pick one per agent.
+Each agent reaches a model in one of four ways. Pick one per agent.
 
 | Method | Billed to | How to set it up |
 |---|---|---|
 | Claude login | Your Claude plan | `./semperwake login <name>`, then sign in in the browser |
 | `ANTHROPIC_API_KEY` | Your Anthropic API account, per token | A key from [console.anthropic.com](https://console.anthropic.com) in the agent's `.env` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Your Claude plan | A long-lived token from `claude setup-token` in the agent's `.env` |
+| `DEEPSEEK_API_KEY` | Your DeepSeek account, per token | A key from [platform.deepseek.com](https://platform.deepseek.com) in the agent's `.env`. See [Run on DeepSeek](#run-on-deepseek) |
 
 Every method still needs `./semperwake login <name>` once, because only a human may accept the
 Bypass Permissions warning.
@@ -264,6 +266,41 @@ token to the agent's `.env`:
 # agents/alpha/.env
 CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
 ```
+
+### Run on DeepSeek
+
+DeepSeek serves an Anthropic-compatible API, so `claude` itself can run on DeepSeek's models. The
+agent, its tools and its supervision are unchanged; only the model behind it differs. Add the key to
+the agent's `.env`:
+
+```bash
+# agents/alpha/.env
+DEEPSEEK_API_KEY=sk-...
+DEEPSEEK_MODEL=deepseek-flash[1m]     # optional; deepseek-v4-pro[1m] for the stronger model
+```
+
+`scripts/claude.sh` then starts `claude` with DeepSeek's endpoint, the key as its bearer token, and
+the model settings from DeepSeek's Claude Code guide. Background tasks and subagents use
+`deepseek-flash`.
+
+| What changes | Why |
+|---|---|
+| No Anthropic credential reaches `claude` | `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are unset, even when Docker already put them in the environment, and the DeepSeek key outranks a stored Claude login. `check` warns if one is still set |
+| No browser sign-in or key question | `claude` takes the token without asking. `./semperwake login <name>` is still needed once, for the Bypass Permissions warning |
+| `ALERT[login-expired]` also means an empty balance | DeepSeek answers `402 Insufficient Balance`, which only a top-up fixes. A bad key shows `401 Authentication Fails` |
+| No usage-limit pause | DeepSeek bills per token instead. A `429` is handled like any other API error |
+
+`check` confirms the switch without printing the key:
+
+```bash
+$ ./semperwake check alpha
+  ok    DEEPSEEK_API_KEY is set: the agent runs on DeepSeek
+```
+
+To go back to Claude, delete the `DEEPSEEK_API_KEY` line and run `./semperwake restart <name>`.
+Anthropic doesn't support running Claude Code on other companies' models, and DeepSeek ignores some
+of what `claude` sends, such as prompt caching hints and MCP server fields. Watch a new DeepSeek agent
+for a day before you rely on it.
 
 ### Without Docker
 
@@ -465,6 +502,8 @@ shared one. [.env.example](.env.example) documents every model, chat and pacing 
 |---|---|---|
 | `ANTHROPIC_API_KEY` | blank | An Anthropic API key. Blank means use the stored Claude login. See [Model access](#model-access) |
 | `CLAUDE_CODE_OAUTH_TOKEN` | blank | A Claude plan token from `claude setup-token`, in place of a stored login |
+| `DEEPSEEK_API_KEY` | blank | A DeepSeek API key. Set, it runs `claude` on DeepSeek and withholds every Anthropic credential. See [Run on DeepSeek](#run-on-deepseek) |
+| `DEEPSEEK_MODEL` | `deepseek-flash[1m]` | The DeepSeek model for the agent's own work, such as `deepseek-v4-pro[1m]` |
 | `CHAT_PROVIDER` | `none` | `none`, `slack` or `discord` |
 | `IDLE_STALL_SECS` | `2400` | How long an unchanged screen counts as frozen. **Must stay above** the agent's longest idle wake, which is 600s in the shipped prompt |
 | `NUDGE_COOLDOWN_SECONDS` | `15` | One burst of events causes one wake within this window |
@@ -574,6 +613,7 @@ Start with `./semperwake check <name>`, and then `./semperwake logs <name>`.
 | `waiting: fill in every placeholder` in the logs | The prompt still has placeholders | Finish the prompt. The agent starts by itself when you save it |
 | `ALERT[login-expired]` | Claude is logged out, or the key is invalid or unapproved | Run `./semperwake login <name>`, or fix `ANTHROPIC_API_KEY`, then `./semperwake restart <name>` |
 | `check` warns `ANTHROPIC_API_KEY does not start with sk-ant-` | Another kind of key was pasted | Copy an API key from console.anthropic.com, then restart |
+| `ALERT[login-expired]` on a DeepSeek agent | The pane shows `401 Authentication Fails` for a bad key, or `402 Insufficient Balance` | Fix `DEEPSEEK_API_KEY` or top up at platform.deepseek.com, then `./semperwake restart <name>` |
 | `ALERT[bypass-unaccepted]` | The permissions warning hasn't been accepted | Run `./semperwake attach <name>` and choose **Yes, I accept**. The watchdog re-arms it within about 2 minutes |
 | `ALERT[usage-limit]` | Claude's usage limit is reached | Nothing. Senders get an automatic reply, messages wait in the queue, and the agent resumes after the reset time in the alert |
 | `ALERT[limit-menu]` | Claude's limit menu didn't close after the reset | Run `./semperwake attach <name>` and choose **Stop and wait for limit to reset** |
