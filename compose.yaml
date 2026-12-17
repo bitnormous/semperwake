@@ -25,6 +25,9 @@ services:
       STATE_DIR: /workspace/.run/state
       EVENT_JSONL: /workspace/.run/events.jsonl
       CURSOR_FILE: /workspace/.run/cursor.txt
+      # The checksum of agents/<agent>/.env when ./semperwake made this container. The
+      # watchdog compares it with the mounted file, to say when an edit isn't in effect.
+      SEMPERWAKE_ENV_SUM: ${SEMPERWAKE_ENV_SUM:-}
     volumes:
       - home:/home/node         # claude login and settings
       - ./agents/${AGENT:-semp}:/workspace  # prompt, memory, ledgers: edit these on the host

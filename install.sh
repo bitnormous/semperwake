@@ -184,6 +184,9 @@ fi
 # ── 1. the agent's env file — every script and unit sources this one file
 say "writing $WORKSPACE/agent.env"
 ( umask 077; { cat <<EOF
+# Written by install.sh from .env every time it runs, so an edit here is lost at the
+# next start. Change .env instead, then apply it:
+# ./semperwake restart $AGENT in Docker, or ./install.sh natively.
 AGENT=$AGENT
 SESSION=$SESSION
 WORKSPACE=$WORKSPACE
@@ -817,6 +820,8 @@ cat > "$WORKSPACE/scripts/watchdog.sh" <<'SCRIPT'
 #      claude is fine               -> back up MODEL_CHAIN once a better profile works
 #   5. pane byte-identical too long -> loop frozen: re-bootstrap, else restart
 #   6. session alive, loop not armed-> re-bootstrap (a bare claude idles forever)
+# And on every pass, in Docker:
+#   0. .env edited since the container was created -> ALERT (only the host can apply it)
 #
 # Deliberately NOT `set -e`: a failing check must not abort the remaining ones.
 set -uo pipefail
@@ -886,6 +891,24 @@ fallback() { # fallback <limit|dead|errors> <detail> [until] — the next profil
     out="$(model fail "$@")"; rc=$?
     switched "$out" "$rc"
 }
+
+# 0. settings. Compose reads .env only when it creates the container, so an edit made
+# since then, such as a key removed to change model, has no effect, and claude carries
+# on with the old one. The container can't make a new container of itself, so tell the
+# owner: once a day, and again for each further edit. ./semperwake passes in the
+# checksum the file had at creation, and /workspace/.env is the same file, mounted.
+if [ -n "${SEMPERWAKE_ENV_SUM:-}" ]; then
+    if [ -f "$WORKSPACE/.env" ]; then
+        sum="$(cksum < "$WORKSPACE/.env" | awk '{ print $1 "-" $2 }')"
+    else
+        sum=none
+    fi
+    if [ "$sum" != "$SEMPERWAKE_ENV_SUM" ]; then
+        [ "$(cat "$STATE/env-changed" 2>/dev/null)" = "$sum" ] || rm -f "$STATE/alert-env-changed"
+        echo "$sum" > "$STATE/env-changed"
+        alert env-changed "agents/$AGENT/.env changed after this container was created, so the change has no effect yet. To apply it, run on the host: ./semperwake restart $AGENT" 86400
+    fi
+fi
 
 # 1. unit
 if ! unit_active; then

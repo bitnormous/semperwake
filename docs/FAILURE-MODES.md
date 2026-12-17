@@ -319,6 +319,24 @@ account switch against the real `claude`.
 tmux capture-pane -p -t "$SESSION" | grep -v '^❯ /' | grep -qiE 'please run .*login|invalid api key'
 ```
 
+### A `.env` edit that never reaches the container
+
+Compose reads `.env` only when it creates a container. A Docker agent's DeepSeek balance ran out, and
+its owner switched it to a Claude subscription by removing the key from `.env`, and from
+`agent.env`, and then restarting `claude`. The container still held the key from when it was created,
+so `claude` came back on DeepSeek, failed the same way, and stayed down for hours. Every file the
+owner looked at said Claude.
+
+**The check:** `semperwake` passes the `.env` checksum in when it creates the container, and the
+watchdog raises `ALERT[env-changed]` once the mounted file stops matching. `./semperwake status <name>`
+also compares Compose's settings hash and the image with what a new container would get. To check
+by hand, this prints `stale` after an edit that hasn't been applied:
+
+```bash
+AGENT=<name> docker compose exec -T agent sh -c \
+  '[ "$(cksum < /workspace/.env | awk "{print \$1 \"-\" \$2}")" = "$SEMPERWAKE_ENV_SUM" ] && echo current || echo stale'
+```
+
 ---
 
 ## Family 2 — the agent is confidently wrong about its own numbers

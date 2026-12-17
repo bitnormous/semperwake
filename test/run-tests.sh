@@ -64,7 +64,25 @@ echo "$*" >> "${SYSTEMCTL_LOG:-/dev/null}"
 exit 0
 EOF
 printf '#!/bin/bash\nexit 0\n' > "$STUB/loginctl"
-printf '#!/bin/bash\necho "AGENT=${AGENT:-} $*" >> "${DOCKER_LOG:-/dev/null}"\n' > "$STUB/docker"
+# docker records every call. A few answer from FAKE_* variables, so a test can stage a
+# running agent, current or out of date: FAKE_RUNNING is its container id, FAKE_CONTAINER
+# its "<settings hash> <image id>", FAKE_CONFIG_HASH the hash Compose would give it now,
+# and FAKE_IMAGE the tagged image's "<id> <source label>".
+cat > "$STUB/docker" <<'EOF'
+#!/bin/bash
+echo "AGENT=${AGENT:-} $* SUM=${SEMPERWAKE_ENV_SUM:-}" >> "${DOCKER_LOG:-/dev/null}"
+case "$*" in
+  build\ *)            echo sha256:newimage ;;
+  "ps -q --filter"*)   printf '%s\n' ${FAKE_PS_IDS:-} ;;
+  *" ps -q "*)         echo "${FAKE_RUNNING:-}" ;;
+  *"config --hash"*)   echo "agent ${FAKE_CONFIG_HASH:-hash1}" ;;
+  "image inspect"*)    echo "${FAKE_IMAGE:-}" ;;
+  "ps --filter"*)      echo "${FAKE_PS_STATUS:-}" ;;
+  *compose.project*)   printf '%s\n' "${FAKE_PROJECTS:-}" ;;
+  inspect\ *)          echo "${FAKE_CONTAINER:-}" ;;
+esac
+exit 0
+EOF
 printf '#!/bin/bash\nexit 0\n' > "$STUB/claude"
 # curl must never reach the network. Record the call, return a plausible body
 # for both providers' DM-resolution endpoints and for a post. CURL_POST_BODY
@@ -1179,6 +1197,31 @@ assert_eq "watchdog never calls systemctl" "$(wc -l < "$SCL" | tr -d ' ')" "0"
 assert_contains "attach logs points at docker" \
   "$(env PATH="$STUB:$PATH" bash "$HC/.local/bin/box-attach" logs 2>&1)" "docker compose logs"
 
+# Found on a real agent: its owner removed a key from .env, and claude restarted on the
+# old one for hours, because the container keeps the .env it was created with.
+assert_contains "the container learns its .env checksum" "$COMPOSE" 'SEMPERWAKE_ENV_SUM: ${SEMPERWAKE_ENV_SUM:-}'
+assert_contains "agent.env says to edit .env instead" "$(head -n 1 "$HC/box/agent.env")" "Written by install.sh from .env"
+bwd() { # bwd [VAR=value...] — the box watchdog on a healthy pane
+  env AGENT_ENV="$HC/box/agent.env" FAKE_PANE='box loop idle' PATH="$STUB:$PATH" \
+      SENDKEYS_LOG="$SK" TMUX_LOG="$TL" SYSTEMCTL_LOG="$SCL" "$@" bash "$HC/box/scripts/watchdog.sh" 2>&1
+}
+printf 'OWNER_ID=1\n' > "$HC/box/.env"
+BSUM="$(cksum < "$HC/box/.env" | awk '{ print $1 "-" $2 }')"
+rm -rf "$SANDBOX/state-box/watchdog"
+assert_lacks "an unchanged .env raises nothing" "$(bwd SEMPERWAKE_ENV_SUM="$BSUM")" "env-changed"
+echo 'MODEL_CHAIN=claude-login' >> "$HC/box/.env"
+R="$(bwd SEMPERWAKE_ENV_SUM="$BSUM")"
+assert_contains "a .env edited since creation alerts" "$R" "ALERT[env-changed]"
+assert_contains "with the command that applies it" "$R" "./semperwake restart box"
+assert_contains "the other checks still run" "$R" "ok"
+assert_contains "once" "$(bwd SEMPERWAKE_ENV_SUM="$BSUM")" "alert 'env-changed' deduped"
+echo 'DEEPSEEK_MODEL=x' >> "$HC/box/.env"
+assert_contains "and again for a further edit" "$(bwd SEMPERWAKE_ENV_SUM="$BSUM")" "ALERT[env-changed]"
+rm "$HC/box/.env"; rm -rf "$SANDBOX/state-box/watchdog"
+assert_contains "a deleted .env alerts too" "$(bwd SEMPERWAKE_ENV_SUM="$BSUM")" "ALERT[env-changed]"
+rm -rf "$SANDBOX/state-box/watchdog"
+assert_lacks "a container made without semperwake skips it" "$(bwd)" "env-changed"
+
 # Enter on the bypass warning selects "No, exit", so pasting there kills claude.
 BL="$SANDBOX/run.out"
 env AGENT_ENV="$HC/box/agent.env" BOOTSTRAP_DELAY_SECS=0 FAKE_PANE='No, exit  Yes, I accept' \
@@ -1251,7 +1294,8 @@ bash -n "$REPO/semperwake" && ok "semperwake parses" || bad "semperwake parses"
 # A copy, because `new` writes under its own agents/ directory.
 CLI="$SANDBOX/cli"; mkdir -p "$CLI/agents"
 cp -R "$REPO/agents/example" "$CLI/agents/example"
-cp -R "$REPO/prompts" "$REPO/providers" "$REPO/compose.yaml" "$REPO/semperwake" "$CLI/"
+cp -R "$REPO/prompts" "$REPO/providers" "$REPO/docker" "$REPO/compose.yaml" "$REPO/semperwake" \
+      "$REPO/install.sh" "$REPO/Dockerfile" "$REPO/.dockerignore" "$CLI/"
 DL="$SANDBOX/docker.log"; : > "$DL"
 sw() { env PATH="$STUB:$PATH" DOCKER_LOG="$DL" bash "$CLI/semperwake" "$@" 2>&1; }
 fill() { sed -i '/<ONE PARAGRAPH/,/>$/d; /<FILL IN/,/>$/d; s/<OWNER_NAME>/Owner/g' "$1"; }
@@ -1335,8 +1379,78 @@ printf 'services:\n  agent: {}\n' > "$CLI/agents/alpha/compose.yaml"
 : > "$DL"; sw down alpha >/dev/null
 assert_contains "an agent's compose.yaml is included" "$(cat "$DL")" "agents/alpha/compose.yaml"
 rm "$CLI/agents/alpha/compose.yaml"
-: > "$DL"; sw restart alpha >/dev/null
-assert_contains "restart applies .env and mount changes" "$(cat "$DL")" "up -d --force-recreate"
+# restart: the image is built from this checkout and checked, then a new container.
+: > "$DL"; R="$(sw restart alpha)"
+L="$(cat "$DL")"
+assert_contains "restart applies .env and mount changes" "$L" "up -d --force-recreate"
+assert_contains "restart builds the image from the checkout" "$L" "build -q --build-arg AGENT_UID=1000 --label semperwake.src="
+assert_contains "the new image's scripts are parsed first" "$L" "run --rm --entrypoint bash sha256:newimage"
+assert_contains "then it is tagged" "$L" "tag sha256:newimage semperwake:local"
+assert_eq "build, check, tag, then the new container" \
+  "$(awk '/ build -q /{b=NR} /--entrypoint bash/{c=NR} / tag /{t=NR} /force-recreate/{r=NR}
+          END{print (b && b<c && c<t && t<r) ? "in order" : "out of order"}' "$DL")" "in order"
+assert_contains "restart says the conversation ends" "$R" "Its live conversation ends"
+SRC="$(sed -n 's/.*semperwake\.src=\([^ ]*\).*/\1/p' "$DL" | head -n 1)"
+assert_contains "the image records the code and AGENT_UID it was built from" "$SRC" "-uid1000"
+# Docker gives even a fully cached rebuild a new image id, and a new id means a new
+# container, so an image built from this code is kept.
+: > "$DL"; FAKE_IMAGE="sha256:newimage $SRC" sw restart alpha >/dev/null
+assert_lacks "an image built from this code is not built again" "$(cat "$DL")" "build -q"
+assert_contains "and the restart still happens" "$(cat "$DL")" "up -d --force-recreate"
+ASUM="$(cksum < "$CLI/agents/alpha/.env" | awk '{ print $1 "-" $2 }')"
+assert_contains "the container is told its .env checksum" "$(grep ' compose ' "$DL" | tail -n 1)" "SUM=$ASUM"
+
+# As Compose does: AGENT_UID from the shared .env, never an agent's own.
+printf 'AGENT_UID=1234\n' > "$CLI/.env"; echo 'AGENT_UID=999' >> "$CLI/agents/alpha/.env"
+: > "$DL"; FAKE_IMAGE="sha256:newimage $SRC" sw restart alpha >/dev/null
+assert_contains "a changed AGENT_UID rebuilds, for the shared one" "$(cat "$DL")" "AGENT_UID=1234"
+assert_lacks "never an agent's own" "$(cat "$DL")" "AGENT_UID=999"
+rm -f "$CLI/.env"; sed -i '/^AGENT_UID=/d' "$CLI/agents/alpha/.env"
+
+# A checkout left mid-merge would put the conflict into the agent's scripts.
+printf '<<<<<<< Updated upstream\n' >> "$CLI/install.sh"
+: > "$DL"; R="$(sw restart alpha)"
+assert_contains "a checkout mid-merge is refused" "$R" "merge conflict markers in install.sh"
+assert_lacks "nothing is built" "$(cat "$DL")" "build -q"
+assert_lacks "and the agent is left as it is" "$(cat "$DL")" " compose "
+sed -i '/^<<<<<<< /d' "$CLI/install.sh"
+
+# A rebuild names the other running agents still on the previous image.
+: > "$DL"
+R="$(FAKE_IMAGE="sha256:oldimage 0-0" FAKE_PS_IDS="c1 c2 c3" \
+     FAKE_PROJECTS=$'semperwake-alpha sha256:oldimage\nsemperwake-bravo sha256:oldimage\nsemperwake-carol sha256:newimage' \
+     sw restart alpha)"
+assert_contains "a rebuild names agents on the previous image" "$R" "Still on the previous image: bravo."
+assert_lacks "but not one already on the new image" "$R" "carol"
+
+# A running agent, current or out of date. hash1 is what Compose would give it now.
+on() { # on <container settings hash> <container image> <tagged image and its label> <command...>
+  local h="$1" i="$2" t="$3"; shift 3
+  FAKE_RUNNING=cid1 FAKE_CONTAINER="$h $i" FAKE_IMAGE="$t" FAKE_PS_STATUS="Up 2 hours" sw "$@"
+}
+R="$(on hash1 sha256:newimage "sha256:newimage $SRC" status alpha)"
+assert_lacks "a current agent is not out of date" "$R" "out of date"
+R="$(on hash0 sha256:newimage "sha256:newimage $SRC" status alpha)"
+assert_contains "status sees a .env changed since the start" "$R" "its .env or compose.yaml changed since it started"
+assert_contains "and says how to apply it" "$R" "./semperwake restart alpha"
+assert_contains "status sees a newer image" \
+  "$(on hash1 sha256:oldimage "sha256:newimage $SRC" status alpha)" "a newer image was built since it started"
+assert_contains "status sees code newer than the image" \
+  "$(on hash1 sha256:newimage "sha256:newimage 0-0" status alpha)" "changed since its image was built"
+assert_contains "and an image built by hand" \
+  "$(on hash1 sha256:newimage "sha256:newimage" status alpha)" "built outside semperwake"
+assert_contains "list marks an agent out of date" \
+  "$(on hash0 sha256:newimage "sha256:newimage $SRC" list)" "Up 2 hours, out of date"
+assert_lacks "and leaves a current one alone" \
+  "$(on hash1 sha256:newimage "sha256:newimage $SRC" list)" "out of date"
+
+# up applies what changed, and leaves a current agent and its conversation alone.
+: > "$DL"; R="$(on hash1 sha256:newimage "sha256:newimage $SRC" up alpha)"
+assert_contains "up leaves a current agent as it is" "$R" "already runs on this code and these settings"
+assert_lacks "without forcing a new container" "$(cat "$DL")" "force-recreate"
+R="$(on hash0 sha256:newimage "sha256:newimage $SRC" up alpha)"
+assert_contains "up restarts an out-of-date agent" "$R" "restarting alpha in a new container, because:"
+assert_contains "and says why" "$R" "its .env or compose.yaml changed since it started"
 
 : > "$DL"; sw job alpha daily-summary >/dev/null
 assert_contains "job queues a normalized event" "$(cat "$DL")" '"kind":"job","job":"daily-summary"'
@@ -1424,6 +1538,32 @@ assert_contains "a new profile is offered as a provider" "$R" "3) Company gatewa
 assert_eq "its key is saved" "$(grep '^GATEWAY_KEY=' "$DENV")" "GATEWAY_KEY=gk-setupvalue"
 assert_eq "it can be home" "$(grep '^MODEL_CHAIN=' "$DENV")" "MODEL_CHAIN=gateway"
 assert_contains "check knows it" "$(sw check delta)" "ok    model gateway is set up"
+
+# A new key or chain reaches a running agent only in a new container, so chain and
+# setup make one themselves, without asking.
+: > "$DL"; R="$(on hash1 sha256:newimage "sha256:newimage $SRC" model delta chain claude-login,deepseek </dev/null)"
+assert_contains "chain restarts a running agent to use it" "$R" "restarting delta in a new container to use it"
+assert_lacks "without asking" "$R" "[y/N]"
+assert_contains "in a new container" "$(grep ' compose ' "$DL" | tail -n 1)" "up -d"
+
+# A switch on an agent whose .env changed since it started: its container doesn't have
+# the new key, so the choice is made with it stopped, and it starts on it anew.
+: > "$DL"; R="$(on hash0 sha256:newimage "sha256:newimage $SRC" model delta deepseek)"
+assert_contains "a switch after a .env change says it restarts" "$R" "changed since it started, so it restarts"
+assert_eq "stop, choose in a container of its own, then start anew" \
+  "$(awk '/ stop/{s=NR} /run --rm -T agent.*sh deepseek/{c=NR} / up -d/{u=NR}
+          END{print (s && s<c && c<u) ? "in order" : "out of order"}' "$DL")" "in order"
+: > "$DL"; on hash1 sha256:newimage "sha256:newimage $SRC" model delta deepseek >/dev/null
+assert_contains "a switch on a current agent runs in it" "$(cat "$DL")" "exec -T agent"
+assert_lacks "and doesn't stop it" "$(cat "$DL")" " stop"
+assert_contains "model shows when the agent is out of date" \
+  "$(on hash0 sha256:newimage "sha256:newimage $SRC" model delta </dev/null)" "delta is out of date"
+
+# The checksum the CLI passes in is the one the watchdog computes in the container.
+CSUM="$(sed -n 's/^AGENT=delta compose .*SUM=\([^ ]*\)$/\1/p' "$DL" | tail -n 1)"
+assert_contains "the CLI passes a checksum of the .env" "$CSUM" "-"
+cp "$DENV" "$HC/box/.env"; rm -rf "$SANDBOX/state-box/watchdog"
+assert_lacks "the CLI and the watchdog agree on it" "$(bwd SEMPERWAKE_ENV_SUM="$CSUM")" "env-changed"
 
 # ═════════════════════════ 12. hermeticity ═════════════════════════
 section "12. Hermeticity"

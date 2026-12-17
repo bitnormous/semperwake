@@ -146,10 +146,10 @@ starts.
 | `./semperwake new <name> [--owner NAME] [--provider none\|slack\|discord]` | Create an agent, or add what an existing folder is missing. It never overwrites your files |
 | `./semperwake check <name>` | List everything that would stop the agent working |
 | `./semperwake login <name>` | Log in to Claude and accept the permissions warning |
-| `./semperwake up <name>` | Run `check`, then start the agent |
+| `./semperwake up <name>` | Run `check`, then start the agent. On a running agent, apply what changed since it started, and leave it alone if nothing did |
 | `./semperwake down <name>` | Stop it, keeping its login and memory |
-| `./semperwake restart <name>` | Restart it and apply `.env` or `compose.yaml` changes |
-| `./semperwake status <name>` | Show whether it's running, and its provider |
+| `./semperwake restart <name>` | Start it again in a new container, with this checkout's code and the current `.env` and `compose.yaml` |
+| `./semperwake status <name>` | Show whether it's running, its provider, and whether it's out of date |
 | `./semperwake attach <name>` | Watch it think (detach with `Ctrl-B` then `d`) |
 | `./semperwake logs <name>` | Follow its logs and watchdog alerts |
 | `./semperwake job <name> <job>` | Run a section of its `JOBS.md` now |
@@ -161,6 +161,24 @@ starts.
 
 A restart starts a new Claude session, so the agent loses its live conversation. What it wrote to
 its memory files stays.
+
+### Applying changes
+
+A container keeps the `.env` and image it was created with, so most changes reach an agent only in a
+new container. The commands make one when they need to:
+
+| Change | How it reaches the agent |
+|---|---|
+| A key or chain from `model <name> setup` or `chain` | Automatically: a running agent restarts to use it |
+| `model <name> <profile>` after `.env` changed | Automatically: the agent restarts on the new `.env` and the chosen profile |
+| `.env` edited by hand, the agent's or the shared one, or `compose.yaml` | `up` or `restart`. Until then the watchdog sends `ALERT[env-changed]`, and `status` and `list` mark the agent out of date |
+| Code: `install.sh`, `providers/`, `prompts/`, `docker/`, the `Dockerfile`, or `AGENT_UID` | `up` or `restart`, which build the image from this checkout first. Other running agents stay on the old image until their own `restart`, and the build names them |
+| A profile in `agents/<name>/providers/` | `restart` |
+
+`up` and `restart` skip the build when the image was built from this exact code. They refuse to build
+from a checkout with merge conflict markers, or one whose scripts don't parse, and leave the agent
+running on its current image. The watchdog sees only the agent's own `.env`, so `status` is the place
+to check after editing the shared one.
 
 ---
 
@@ -392,8 +410,9 @@ DEEPSEEK_MODEL [deepseek-flash[1m]]:
 ==> MODEL_CHAIN=claude-login,deepseek saved in agents/alpha/.env
 ```
 
-It writes `MODEL_CHAIN` and the keys into `agents/alpha/.env`, then offers to restart the agent so a
-new key reaches it. You can also write them by hand:
+It writes `MODEL_CHAIN` and the keys into `agents/alpha/.env`. If the agent is running, it then
+restarts it in a new container, which is the only way a new key reaches it. You can also write them
+by hand, and then run `./semperwake restart alpha`:
 
 ```bash
 # agents/alpha/.env
@@ -689,13 +708,13 @@ These apply to Docker only:
 | `BOOTSTRAP_DELAY_SECS` | `25` | Delay before pasting the prompt into a new session. The watchdog allows 60s, so keep it below that |
 | `RELOGIN_TIMEOUT_SECS` | `1800` | How long a usage-limit sign-in link waits for your code before the sign-in screen is closed |
 | `PROMPT_POLL_SECS` | `10` | How often to look for a filled-in prompt |
-| `AGENT_UID` | `1000` | Container user ID, for Linux hosts. Set it in the shell or the root `.env`, then rebuild |
+| `AGENT_UID` | `1000` | Container user ID, for Linux hosts. Set it in the shell or the root `.env`, then `./semperwake restart <name>` rebuilds the image |
 
 Compose sets `WORKSPACE`, `STATE_DIR`, `EVENT_JSONL` and `CURSOR_FILE` itself, so they can't move an
 agent's state out of its folder.
 
 Claude Code doesn't update itself in the container. To upgrade, change `CLAUDE_CODE_VERSION` in the
-`Dockerfile`, run `docker compose build`, and restart your agents.
+`Dockerfile`, then run `./semperwake restart <name>` for each agent. The first one builds the image.
 
 ---
 
@@ -796,11 +815,12 @@ Start with `./semperwake check <name>`, and then `./semperwake logs <name>`.
 | Discord messages arrive empty | Message Content Intent is off | Enable it in the Discord developer portal |
 | The agent replies to itself | `SELF_BOT_ID` is empty or wrong | Set it to the bot's user ID, then restart |
 | The agent ignores you in a channel | The bot isn't in the channel, or it isn't listed | Invite the bot, and add the ID to `OWNER_CHANNELS` |
-| A `.env` or `compose.yaml` change had no effect | The container still has the old settings | Run `./semperwake restart <name>` |
+| A `.env` or `compose.yaml` change had no effect, or `ALERT[env-changed]` | The container still has the old settings | Run `./semperwake restart <name>`. Editing `agent.env` instead does nothing lasting: it's written from `.env` on every start |
+| `merge conflict markers in …` from `up` or `restart` | The checkout is mid-merge | Resolve the conflict. The agent keeps running on its current image meanwhile |
 | No alerts appear in chat | There's no provider, or no channel | With `CHAT_PROVIDER=none`, read `.run/state/notify.log` |
 | `notify: delivery failed` | Slack or Discord refused the message | `grep UNDELIVERED agents/<name>/.run/state/notify.log` shows the message and the API's reply |
 | The agent ignores `@` mentions of its Discord role | `SELF_BOT_ID` is empty or wrong | Set it to the bot's user ID, then restart |
-| `Permission denied` on Linux | The container's user doesn't own `agents/` | Set `AGENT_UID=$(id -u)` in the root `.env`, then run `docker compose build` |
+| `Permission denied` on Linux | The container's user doesn't own `agents/` | Set `AGENT_UID=$(id -u)` in the root `.env`, then run `./semperwake restart <name>`, which rebuilds the image for it |
 | The wrong agent responds to `docker compose` | `AGENT` wasn't set | Use `./semperwake`, or prefix commands with `AGENT=<name>` |
 | An agent keeps restarting | It's crashing on start | Find the first error with `./semperwake logs <name>` |
 

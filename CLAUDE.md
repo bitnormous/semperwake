@@ -104,6 +104,8 @@ Nothing enforces these except tests and care, so change every location together:
 | Which messages expect a reply (`[OWNER-DM]`, `[OWNER-CHAN]`, `[MENTION]`) | `signal-filter.py` and `reply_channel` in `nudger.sh`, both in `install.sh` |
 | A switch kills the tmux session, and check 2 waits 120s after one before restarting | `switch_to` in `model.sh` and check 2 in `watchdog.sh` |
 | Claude Code's usage-limit menu text (`stop and wait for limit to reset`) | `LIMIT` in `claude-state.sh`, `MENU` in `wake.sh` and `menu_open` in `relogin.sh`, all in `install.sh` |
+| The agent `.env` checksum (`cksum`, as `<crc>-<size>`, or `none` without a file) | `env_sum` in `semperwake`, `SEMPERWAKE_ENV_SUM` in `compose.yaml`, and check 0 in `watchdog.sh` in `install.sh` |
+| What the image is built from | `.dockerignore` and the `Dockerfile`, and `src_sum` and the conflict-marker check in `build_image`, in `semperwake` |
 
 ## Code style
 
@@ -163,7 +165,14 @@ when the agent is never started.
 ## Behaviour worth knowing
 
 - `docker compose restart` keeps the old `.env` and mounts, so `semperwake restart` recreates the
-  container instead.
+  container instead. `docker compose up -d` recreates it exactly when its settings or its image
+  changed, so `semperwake up` applies changes and leaves a current agent alone.
+- `semperwake up` and `restart` build the image from the working tree, so uncommitted changes reach
+  the agent. They skip the build when the image's `semperwake.src` label matches `build_key`, because
+  Docker gives even a fully cached rebuild a new image ID, which would mean a new container.
+- `model setup` and `chain` recreate a running agent themselves, and `model <profile>` does when its
+  `.env` changed. A hand edit to `.env` raises `ALERT[env-changed]` from inside the container, which
+  can't recreate itself.
 - A restart loses the live Claude conversation. Only memory files carry over, so don't restart
   `claude` to fix a problem in a helper process.
 - The bypass-permissions warning defaults to `No, exit`, so typing Enter on it kills `claude`. Never

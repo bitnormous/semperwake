@@ -184,6 +184,7 @@ Runs every 2 minutes. Checks are ordered by *how silently* each failure kills th
 | Context full | every request fails | `/compact`, then a guarded restart |
 | Pane byte-identical too long | loop frozen | re-paste prompt, else restart |
 | Pane has no loop markers | bare `claude`, no prompt | re-paste prompt |
+| Docker only, every pass: the mounted `.env` differs from the one the container was created with | the edit has no effect | **alert a human**: only the host can create a new container |
 
 **The frozen-pane check is why the watchdog reads the pane at all.** A frozen loop has a live process, a
 live session, and an active unit. The only external evidence is that the pane stops changing:
@@ -420,6 +421,14 @@ when that boundary is what you want, or when the host has no systemd. `docker/en
 same generated scripts with a restart loop per process, not one shared exit, because restarting
 `claude` costs the agent its live context and a crashed nudger shouldn't. The watchdog has no units
 to manage there, so it restarts by killing the tmux session, which makes `run.sh` exit into its loop.
+
+A container keeps the `.env` and image it was created with, so a change to either reaches the agent
+only in a new container, and nothing inside the container can make one. The host's `semperwake` does
+it at the points that need it: `up` and `restart` build the image when the code changed, and Compose
+then recreates the container exactly when its settings or image changed; `model setup` and `chain`
+recreate a running agent after writing a key. Nothing runs on the host between commands, so a hand
+edit to `.env` is caught from inside instead: `semperwake` passes the file's checksum in at creation,
+and the watchdog alerts when the mounted file stops matching it.
 
 **Why not a web dashboard instead of tmux?** `tmux attach` is already a perfect live view that
 needs no code, no port, and no auth layer of its own. `tmux capture-pane` is already an API.
