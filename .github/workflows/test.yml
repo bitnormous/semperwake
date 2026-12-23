@@ -1,0 +1,35 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Pull requests run code from strangers, so the job gets nothing it could misuse.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to a commit, because a tag can be moved to different code.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+
+      - name: Syntax check every shell script
+        run: |
+          for f in install.sh semperwake docker/entrypoint.sh test/run-tests.sh; do
+            echo "-- $f"
+            bash -n "$f"
+          done
+
+      - name: Run the test suite
+        # Hermetic: stubs tmux/systemctl/loginctl/claude/jq/curl and installs
+        # into a throwaway HOME. Touches no systemd units and makes no network calls.
+        run: ./test/run-tests.sh
+
+      - name: Build the Docker image
+        run: docker build -t semperwake .

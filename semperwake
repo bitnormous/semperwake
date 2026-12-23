@@ -1,0 +1,479 @@
+#!/bin/bash
+# semperwake — create, check and run the agents in agents/<name> with Docker.
+#
+# This only drives `docker compose`: nothing here runs while an agent runs, so an
+# agent never depends on it. Written for the bash 3.2 that macOS ships.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENTS="$ROOT/agents"
+PLACEHOLDERS='<(OWNER_NAME|FILL IN|ONE PARAGRAPH)'
+
+die() { echo "error: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+
+usage() {
+  cat <<EOF
+usage: ./semperwake <command> [agent]
+
+  new <name> [--owner NAME] [--provider none|slack|discord]
+                     create agents/<name>, or add what an existing folder is missing
+  check <name>       find what would stop this agent working
+  login <name>       log in to Claude and accept the permissions warning, once
+  up <name>          check the agent, build and log in if needed, then start it
+  down <name>        stop it, keeping its login and memory
+  restart <name>     restart it, applying any .env or <name>.compose.yaml changes
+  status <name>      show whether it is running and healthy
+  attach <name>      watch it think (detach: Ctrl-B then d)
+  logs <name>        follow its logs and watchdog alerts
+  job <name> <job>   run a section of its JOBS.md now
+  list               show every agent
+  build              rebuild the image, after a git pull or an AGENT_UID change
+EOF
+}
+
+# The user that owns agents/ when root runs this: the container's, never root itself.
+root_agent_uid() {
+  local uid="${AGENT_UID:-}"
+  [ -n "$uid" ] || uid="$(sed -n 's/^AGENT_UID=//p' "$ROOT/.env" 2>/dev/null | tail -n 1)" || true
+  echo "${uid:-1000}"
+}
+
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]*$ ]]; }
+
+need_agent() { # need_agent <name> — every command but `new` runs on an existing agent
+  [ -n "${1:-}" ] || { usage >&2; exit 1; }
+  valid_name "$1" || die "'$1' is not a valid agent name"
+  [ -d "$AGENTS/$1" ] || die "no agent '$1'. Create it with: ./semperwake new $1"
+}
+
+# The agent can write everything in agents/<name>, and Compose runs with the host's
+# rights. Settings read from in there would let an agent mount the host's disk into
+# itself, so they live beside its folder, and a .env that points elsewhere is refused.
+# Only starting commands check this: a misbehaving agent must always be stoppable.
+trusted() { # trusted <name>
+  [ ! -e "$AGENTS/$1/compose.yaml" ] && [ ! -L "$AGENTS/$1/compose.yaml" ] \
+    || die "agents/$1/compose.yaml is no longer read, because the agent can edit it. Check what it says, then: mv agents/$1/compose.yaml agents/$1.compose.yaml"
+  [ ! -L "$AGENTS/$1/.env" ] \
+    || die "agents/$1/.env is a symlink, which could hand the agent another file's secrets. Replace it with a real file"
+}
+
+# docker_problem — print why Docker can't be used, or nothing. Docker's own errors name
+# a socket or an unknown command, which doesn't tell a newcomer what to do next.
+docker_problem() {
+  local err version major minor
+  command -v docker >/dev/null 2>&1 \
+    || { echo "Docker is not installed. Get it from https://docs.docker.com/get-started/get-docker/"; return; }
+  if ! err="$(docker info 2>&1 >/dev/null)"; then
+    case "$err" in
+      *"ermission denied"*) echo "your user may not use Docker. Run: sudo usermod -aG docker $(id -un), then log out and back in" ;;
+      *) echo "Docker is not running. Start Docker Desktop (Linux: sudo systemctl start docker, Colima: colima start)" ;;
+    esac
+    return
+  fi
+  version="$(docker compose version --short 2>/dev/null)" \
+    || { echo "Docker Compose is missing. Install it from https://docs.docker.com/compose/install/"; return; }
+  # Older versions reject compose.yaml with a schema error that never mentions the version.
+  IFS=. read -r major minor _ <<EOF
+${version#v}
+EOF
+  case "${major:-x}${minor:-x}" in *[!0-9]*) return ;; esac
+  if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 24 ]; }; then
+    echo "Docker Compose $version is too old: 2.24 or later is needed. See https://docs.docker.com/compose/install/"
+  fi
+}
+
+need_docker() { local problem; problem="$(docker_problem)"; [ -z "$problem" ] || die "$problem"; }
+
+# On Linux the container's user must own agents/, or every write fails and the agent
+# restarts forever. Docker on macOS maps ownership itself. root keeps the default,
+# because claude refuses to run as root: `new` gives the folder to that user instead.
+if [ "$(uname -s)" = Linux ] && [ "$(id -u)" -ne 0 ] && [ -z "${AGENT_UID:-}" ] \
+   && ! grep -q '^AGENT_UID=.' "$ROOT/.env" 2>/dev/null; then
+  AGENT_UID="$(id -u)"; export AGENT_UID
+fi
+
+compose() { # compose <name> <args...> — adds agents/<name>.compose.yaml if there is one
+  local name="$1" files=(-f "$ROOT/compose.yaml"); shift
+  [ ! -f "$AGENTS/$name.compose.yaml" ] || files+=(-f "$AGENTS/$name.compose.yaml")
+  AGENT="$name" docker compose --project-directory "$ROOT" "${files[@]}" "$@"
+}
+
+cfg() { # cfg <name> <key> — same precedence as compose: the agent's .env, then the shared one
+  local file value
+  for file in "$AGENTS/$1/.env" "$ROOT/.env"; do
+    [ -f "$file" ] && grep -q "^$2=" "$file" || continue
+    value="$(sed -n "s/^$2=//p" "$file" | tail -n 1)"
+    value="${value%\"}"; value="${value#\"}"; value="${value%\'}"; value="${value#\'}"
+    printf '%s' "$value"
+    return 0
+  done
+}
+
+provider_keys() { # provider_keys <provider> — the settings it needs
+  [ "$1" = none ] || echo OWNER_ID SELF_BOT_ID OWNER_CHANNELS INCIDENT_CHANNELS
+  case "$1" in
+    slack)   echo SLACK_APP_TOKEN SLACK_BOT_TOKEN ;;
+    discord) echo DISCORD_BOT_TOKEN ;;
+  esac
+}
+
+write_env() { # write_env <file> <provider> — only the settings this provider needs
+  (
+    umask 077
+    {
+      echo "# Settings for this agent only. See .env.example for every option."
+      echo "CHAT_PROVIDER=$2"
+      for key in $(provider_keys "$2"); do echo "$key="; done
+      # Commented, because a blank value would override a key in the shared .env.
+      echo "# Use an API key instead of a Claude login:"
+      echo "#ANTHROPIC_API_KEY=sk-ant-..."
+      echo "# Or run on DeepSeek instead of Claude:"
+      echo "#DEEPSEEK_API_KEY=sk-..."
+    } > "$1"
+  )
+}
+
+# replace <file> <mode> — swap in stdin. The temporary file sits outside the agent's own
+# folder, where the agent could put a symlink in its place.
+replace() {
+  local tmp; tmp="$(mktemp "$AGENTS/.tmp.XXXXXX")"
+  cat > "$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"
+}
+
+set_provider() { # set_provider <name> <provider> — change an existing .env, keeping its values
+  local env="$AGENTS/$1/.env" key
+  { grep -v '^CHAT_PROVIDER=' "$env" || true
+    echo "CHAT_PROVIDER=$2"
+    # Only what is set nowhere, because a blank line here would hide a shared value.
+    for key in $(provider_keys "$2"); do
+      grep -q "^$key=" "$env" "$ROOT/.env" 2>/dev/null || echo "$key="
+    done
+  } | replace "$env" 600
+}
+
+fill() { # fill <prompt> <placeholder> <text> — replace <placeholder ...>, which can span lines
+  # Through the environment, because awk -v and sed would both interpret what was typed.
+  FIND="<$2" TEXT="$3" awk '
+    skip     { if (/>$/ && !/<ID>$/) skip = 0; next }
+    { at = index($0, ENVIRON["FIND"]) }
+    at       { print substr($0, 1, at - 1) ENVIRON["TEXT"]; if (!/>$/) skip = 1; next }
+             { print }' "$1" | replace "$1" 644
+}
+
+ask() { # ask <question> [default] — the answer is left in $REPLY
+  echo; echo "$1"
+  [ -z "${2:-}" ] || echo "  Enter for: $2"
+  printf '> '
+  IFS= read -r REPLY || REPLY=""
+  REPLY="${REPLY:-${2:-}}"
+}
+
+# The prompt is long, and an unfilled one never starts, so ask for its three answers here
+# rather than send a newcomer to find them. Anything skipped keeps its placeholder.
+ask_prompt() { # ask_prompt <prompt> <owner>
+  local prompt="$1" owner="${2:-the owner}"
+  if grep -q '<ONE PARAGRAPH' "$prompt"; then
+    ask "What is this agent's job, and what must it leave to others? One line, or Enter to write it later:"
+    [ -z "$REPLY" ] || fill "$prompt" "ONE PARAGRAPH" "$REPLY"
+  fi
+  if grep -q '<FILL IN: your routing rules' "$prompt"; then
+    ask "When should it message $owner? One line:" \
+      "Report finished work and anything that needs a decision. If nothing needs attention, stay SILENT."
+    fill "$prompt" "FILL IN: your routing rules" "$REPLY"
+  fi
+  if grep -q '<FILL IN: your own hard laws' "$prompt"; then
+    ask "What must it never do? One line:" \
+      "Never push to main: use a branch and a PR. Never merge your own PR. Never edit a database by hand."
+    fill "$prompt" "FILL IN: your own hard laws" "$REPLY"
+  fi
+}
+
+cmd_new() {
+  local name="${1:-}" owner="" provider="" file dir prompt added=0 interactive=0
+  [ -n "$name" ] || { usage >&2; exit 1; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --owner)    [ "$#" -ge 2 ] || die "--owner needs a value"; owner="$2"; shift 2 ;;
+      --provider) [ "$#" -ge 2 ] || die "--provider needs a value"; provider="$2"; shift 2 ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+  valid_name "$name" || die "'$name' is not valid: use lowercase letters, digits and hyphens"
+  [ "$name" != example ] || die "'example' is the template. Choose another name"
+  case "$provider" in ''|none|slack|discord) ;; *) die "--provider must be none, slack or discord" ;; esac
+
+  dir="$AGENTS/$name"; prompt="$dir/BOOTSTRAP-PROMPT.txt"
+  for file in "$prompt" "$dir/.env"; do
+    [ ! -L "$file" ] || die "$file is a symlink. Replace it with a real file"
+  done
+  [ ! -t 0 ] || [ ! -t 1 ] || interactive=1
+  mkdir -p "$dir/memory"
+  # Existing files are never replaced, so this is also how a folder you already
+  # have joins: it gains what is missing and keeps every edit.
+  for file in "$AGENTS"/example/*.md; do
+    [ -e "$dir/$(basename "$file")" ] && continue
+    cp "$file" "$dir/"
+    added=$((added + 1))
+  done
+  if grep -q '^- \*\*Name:\*\* Example$' "$dir/IDENTITY.md"; then
+    sed -i.bak "s/^- \*\*Name:\*\* Example$/- **Name:** $name/" "$dir/IDENTITY.md" && rm -f "$dir/IDENTITY.md.bak"
+  fi
+  if [ ! -e "$prompt" ]; then
+    sed -e "s|<AGENT_NAME>|$name|g" -e "s|<WORKSPACE>|/workspace|g" \
+        -e "s|<EVENT_JSONL>|/workspace/.run/events.jsonl|g" \
+        -e "s|<CURSOR_FILE>|/workspace/.run/cursor.txt|g" -e "s|<SESSION>|$name|g" \
+        "$ROOT/prompts/BOOTSTRAP-PROMPT.txt" > "$prompt"
+    added=$((added + 1))
+  fi
+  if [ ! -e "$dir/.env" ]; then
+    write_env "$dir/.env" "${provider:-none}"
+    added=$((added + 1))
+  elif [ -n "$provider" ] && [ "$(cfg "$name" CHAT_PROVIDER)" != "$provider" ]; then
+    set_provider "$name" "$provider"
+    say "agents/$name/.env now uses $provider"
+  fi
+
+  if grep -q '<OWNER_NAME>' "$prompt"; then
+    if [ -z "$owner" ] && [ "$interactive" -eq 1 ]; then
+      ask "Who does this agent answer to? Your name:"; owner="$REPLY"
+    fi
+    if [ -n "$owner" ]; then
+      # Split on the placeholder, so a name can hold characters sed treats as special.
+      OWNER="$owner" awk -F '<OWNER_NAME>' '{ line = $1
+        for (i = 2; i <= NF; i++) line = line ENVIRON["OWNER"] $i
+        print line }' "$prompt" | replace "$prompt" 644
+    fi
+  fi
+  [ "$interactive" -eq 0 ] || ask_prompt "$prompt" "$owner"
+  # See AGENT_UID above.
+  if [ "$(uname -s)" = Linux ] && [ "$(id -u)" -eq 0 ]; then
+    chown -R "$(root_agent_uid)" "$dir"
+  fi
+
+  echo
+  say "agents/$name is ready ($added files added)"
+  echo
+  echo "Next:"
+  if grep -qE "$PLACEHOLDERS" "$prompt"; then
+    echo "  1. Fill in the placeholders in agents/$name/BOOTSTRAP-PROMPT.txt,"
+    echo "     or run ./semperwake new $name in a terminal to be asked for them"
+  else
+    echo "  1. Optional: read agents/$name/BOOTSTRAP-PROMPT.txt, its safety rules, and SOUL.md"
+  fi
+  echo "  2. To use an API key or chat, set it in agents/$name/.env. A Claude login needs nothing here"
+  echo "  3. ./semperwake up $name"
+}
+
+# check prints every problem at once, so fixing an agent never takes one run per fault.
+PROBLEMS=0
+pass() { echo "  ok    $*"; }
+warn() { echo "  warn  $*"; }
+fail() { echo "  FAIL  $*"; PROBLEMS=$((PROBLEMS + 1)); }
+
+need_value() { # need_value <name> <key> [required prefix]
+  local value; value="$(cfg "$1" "$2")"
+  if [ -z "$value" ]; then fail "$2 is empty"
+  elif [ -n "${3:-}" ] && [ "${value#"$3"}" = "$value" ]; then fail "$2 should start with $3"
+  else pass "$2 is set"; fi
+}
+
+check_config() { # check_config <name> — everything that can be checked without Docker
+  local name="$1" dir="$AGENTS/$1" prompt provider key dskey lines
+  prompt="$dir/BOOTSTRAP-PROMPT.txt"
+
+  if [ ! -f "$prompt" ]; then
+    fail "no BOOTSTRAP-PROMPT.txt. Run: ./semperwake new $name"
+  elif lines="$(grep -nE "$PLACEHOLDERS" "$prompt" | cut -d: -f1 | paste -sd, -)" && [ -n "$lines" ]; then
+    fail "BOOTSTRAP-PROMPT.txt still has placeholders on lines: $lines"
+  else
+    pass "prompt is filled in"
+  fi
+
+  provider="$(cfg "$name" CHAT_PROVIDER)"; provider="${provider:-none}"
+  case "$provider" in
+    none) pass "no chat provider: the agent paces itself and reports to a log" ;;
+    slack|discord)
+      need_value "$name" OWNER_ID
+      if [ "$provider" = slack ]; then
+        need_value "$name" SLACK_APP_TOKEN xapp-
+        need_value "$name" SLACK_BOT_TOKEN xoxb-
+      else
+        need_value "$name" DISCORD_BOT_TOKEN
+      fi
+      [ -n "$(cfg "$name" SELF_BOT_ID)" ] \
+        && pass "SELF_BOT_ID is set" \
+        || warn "SELF_BOT_ID is empty: the agent can read its own messages as new input"
+      ;;
+    *) fail "CHAT_PROVIDER must be none, slack or discord (got '$provider')" ;;
+  esac
+
+  # A key that is set but wrong only shows up once the agent tries to think.
+  key="$(cfg "$name" ANTHROPIC_API_KEY)"
+  dskey="$(cfg "$name" DEEPSEEK_API_KEY)"
+  if [ -n "$dskey" ]; then
+    case "$dskey" in
+      sk-ant-*) warn "DEEPSEEK_API_KEY looks like an Anthropic key: copy one from platform.deepseek.com" ;;
+      sk-*)     pass "DEEPSEEK_API_KEY is set: the agent runs on DeepSeek" ;;
+      *)        warn "DEEPSEEK_API_KEY does not start with sk-: check it is a DeepSeek API key" ;;
+    esac
+    [ -z "$key$(cfg "$name" CLAUDE_CODE_OAUTH_TOKEN)" ] \
+      || warn "an Anthropic credential is set too, and is ignored while DEEPSEEK_API_KEY is set"
+  elif [ -n "$key" ]; then
+    [ "${key#sk-ant-}" != "$key" ] \
+      && pass "ANTHROPIC_API_KEY is set" \
+      || warn "ANTHROPIC_API_KEY does not start with sk-ant-: check it is an Anthropic API key"
+  fi
+}
+
+image_built() { docker image inspect semperwake:local >/dev/null 2>&1; }
+
+LOGIN=unknown   # set by check_docker: ok | missing | unaccepted | unknown
+check_docker() { # check_docker <name>
+  local name="$1" rc=0 problem
+  problem="$(docker_problem)"
+  if [ -n "$problem" ]; then fail "$problem"; return; fi
+  if ! image_built; then
+    warn "image not built yet: 'up' or 'login' builds it, which takes several minutes"
+    return
+  fi
+  pass "Docker is running and the image is built"
+  compose "$name" run --rm -T agent sh -c '
+    [ -f /workspace/BOOTSTRAP-PROMPT.txt ] || exit 5
+    [ -w /workspace ] || exit 6
+    [ -w "$HOME" ] || exit 7
+    [ -s "$HOME/.claude/.credentials.json" ] || [ -n "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${DEEPSEEK_API_KEY:-}" ] || exit 3
+    grep -q skipDangerousModePermissionPrompt "$HOME/.claude/settings.json" 2>/dev/null || exit 4
+  ' >/dev/null 2>&1 </dev/null || rc=$?
+  LOGIN=unknown
+  case "$rc" in
+    0) LOGIN=ok;         pass "logged in, and the permissions warning is accepted" ;;
+    3) LOGIN=missing;    warn "no Claude login yet: 'up' asks for it. Or set ANTHROPIC_API_KEY or DEEPSEEK_API_KEY first" ;;
+    4) LOGIN=unaccepted; warn "permissions warning not accepted yet: 'up' asks for it" ;;
+    5) fail "Docker cannot see agents/$name. Move this folder under your home directory, or share it in Docker's file sharing settings" ;;
+    6) if [ "$(id -u)" -eq 0 ]; then fail "the agent cannot write agents/$name. Run: chown -R $(root_agent_uid) agents/$name && ./semperwake build"
+       else fail "the agent cannot write agents/$name. Make sure you own it, then run: ./semperwake build"; fi ;;
+    # A volume keeps the owner it was created with, so it outlives a changed AGENT_UID.
+    7) fail "the login volume belongs to a different user ID. Recreate it, then log in again: ./semperwake down $name && docker volume rm semperwake-${name}_home" ;;
+    *) warn "could not check the login (exit $rc)" ;;
+  esac
+}
+
+verdict() { # verdict <name>
+  [ "$PROBLEMS" -eq 0 ] || { echo; echo "$PROBLEMS problem(s) to fix before $1 can start."; return 1; }
+}
+
+cmd_check() {
+  PROBLEMS=0
+  say "checking $1"
+  check_config "$1"
+  check_docker "$1"
+  verdict "$1" || return 1
+  echo
+  if [ "$LOGIN" = ok ]; then echo "$1 is ready."; else echo "$1 is ready. Next: ./semperwake up $1"; fi
+}
+
+cmd_build() {
+  need_docker
+  say "building the image (several minutes the first time)"
+  compose semp build
+}
+
+cmd_login() { # cmd_login <name>
+  image_built || cmd_build
+  # Through the installer and claude.sh, as the agent itself starts. Running claude
+  # directly would ignore a DeepSeek key, and ask for a Claude sign-in even when a
+  # key or token is set.
+  compose "$1" run --rm agent bash -c \
+    'bash /opt/semperwake/install.sh >/dev/null && exec "$WORKSPACE/scripts/claude.sh" "$WORKSPACE/agent.env"'
+}
+
+cmd_up() {
+  # Config first: nobody should wait for a build to hear about a placeholder.
+  PROBLEMS=0
+  say "checking $1"
+  check_config "$1"
+  local problem; problem="$(docker_problem)"
+  [ -z "$problem" ] || fail "$problem"
+  verdict "$1" || exit 1
+  image_built || cmd_build
+  check_docker "$1"
+  verdict "$1" || exit 1
+
+  # Started without these, claude waits on a screen nobody is watching.
+  case "$LOGIN" in missing|unaccepted)
+    if [ -t 0 ] && [ -t 1 ]; then
+      echo
+      say "one-time setup: Claude opens now"
+      [ "$LOGIN" != missing ] || echo "    - sign in with the link it prints, and paste the code back"
+      echo "    - read the Bypass Permissions warning, then choose \"Yes, I accept\""
+      echo "    - type /exit to come back here, and the agent starts"
+      printf 'Press Enter to continue '; IFS= read -r _ || true
+      cmd_login "$1" || true
+      check_docker "$1"
+      case "$LOGIN" in missing|unaccepted) die "setup is not finished. Run ./semperwake up $1 to try again" ;; esac
+    else
+      warn "starting anyway, but $1 will wait until you run: ./semperwake login $1, then restart $1"
+    fi ;;
+  esac
+  compose "$1" up -d
+  echo
+  echo "$1 is starting. It needs about 30 seconds to load its prompt."
+  echo "  ./semperwake attach $1   watch it think (leave with Ctrl-B, then d)"
+  echo "  ./semperwake logs $1     follow its logs"
+}
+
+cmd_job() {
+  local name="$1" job="${2:-}" line
+  [[ "$job" =~ ^[A-Za-z0-9._-]+$ ]] || die "usage: ./semperwake job <agent> <job>"
+  line="{\"kind\":\"job\",\"job\":\"$job\",\"prompt_file\":\"/workspace/JOBS.md\",\"prompt_anchor\":\"$job\"}"
+  # Through the container, not the host path, so a cron job fails visibly when the
+  # agent is down rather than queueing work nobody is awake to read.
+  compose "$name" exec -T agent sh -c 'printf "%s\n" "$1" >> "$EVENT_JSONL"' sh "$line"
+  say "queued $job for $name"
+}
+
+cmd_list() {
+  local dir name state found=0
+  printf '%-20s %-10s %s\n' AGENT PROVIDER STATE
+  for dir in "$AGENTS"/*/; do
+    name="$(basename "$dir")"
+    [ "$name" != example ] || continue
+    found=1
+    state="$(docker ps --filter "label=com.docker.compose.project=semperwake-$name" \
+               --format '{{.Status}}' 2>/dev/null | head -n 1)"
+    local provider; provider="$(cfg "$name" CHAT_PROVIDER)"
+    printf '%-20s %-10s %s\n' "$name" "${provider:-none}" "${state:-stopped}"
+  done
+  [ "$found" -eq 1 ] || echo "(none yet: ./semperwake new <name>)"
+}
+
+command="${1:-help}"
+[ "$#" -eq 0 ] || shift
+case "$command" in
+  new)     cmd_new "$@" ;;
+  list)    cmd_list ;;
+  build)   cmd_build ;;
+  help|-h|--help) usage ;;
+  check|login|up|down|restart|status|attach|logs|job)
+    need_agent "${1:-}"
+    name="$1"; shift
+    case "$command" in check|login|up|restart) trusted "$name" ;; esac
+    # check and up report a Docker problem among the others.
+    case "$command" in check|up) ;; *) need_docker ;; esac
+    case "$command" in
+      check)   cmd_check "$name" ;;
+      login)   cmd_login "$name" ;;
+      up)      cmd_up "$name" ;;
+      down)    compose "$name" down ;;
+      # Recreated, not `compose restart`, which keeps the old .env and mounts.
+      restart) compose "$name" up -d --force-recreate ;;
+      status)  compose "$name" ps; compose "$name" exec -T agent "$name-attach" status ;;
+      attach)  compose "$name" exec agent "$name-attach" ;;
+      logs)    compose "$name" logs -f ;;
+      job)     cmd_job "$name" "$@" ;;
+    esac
+    ;;
+  *) usage >&2; exit 1 ;;
+esac
